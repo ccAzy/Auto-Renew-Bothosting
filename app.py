@@ -184,49 +184,94 @@ def turnstile_token(sb):
         return ""
 
 
+def _activate_window():
+    """Xvfb 下把 Chrome 窗口提到前台，否则 xdotool 点击可能落在别处。"""
+    if os.name == "nt":
+        return
+    for cls in ("chrome", "chromium", "Chromium", "Chrome", "google-chrome"):
+        try:
+            r = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", cls],
+                               capture_output=True, text=True, timeout=3)
+            wids = [w for w in r.stdout.strip().split("\n") if w.strip()]
+            if wids:
+                subprocess.run(["xdotool", "windowactivate", "--sync", wids[0]],
+                               timeout=3, stderr=subprocess.DEVNULL)
+                time.sleep(0.2)
+                return
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        subprocess.run(["xdotool", "getactivewindow", "windowactivate"],
+                       timeout=3, stderr=subprocess.DEVNULL)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _ts_coords(sb):
+    """定位 Turnstile 控件坐标（含 shadowRoot 与隐藏 input 的兜底）。"""
+    try:
+        return run_js(sb, """
+            function findWidget(root) {
+                var els = root.querySelectorAll(
+                    'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [id*="cf-chl"]');
+                for (var i = 0; i < els.length; i++) {
+                    var r = els[i].getBoundingClientRect();
+                    if (r.width > 50 && r.height > 20) return els[i];
+                }
+                var all = root.querySelectorAll('*');
+                for (var j = 0; j < all.length; j++) {
+                    if (all[j].shadowRoot) {
+                        var f = findWidget(all[j].shadowRoot);
+                        if (f) return f;
+                    }
+                }
+                return null;
+            }
+            function boxFromTokenInput() {
+                var el = document.querySelector('input[name="cf-turnstile-response"]');
+                var cur = el ? el.parentElement : null;
+                for (var k = 0; k < 6 && cur; k++) {
+                    var r = cur.getBoundingClientRect();
+                    if (r.width > 100 && r.width < 600 && r.height > 30 && r.height < 140) return cur;
+                    cur = cur.parentElement;
+                }
+                return null;
+            }
+            var hit = findWidget(document) || boxFromTokenInput();
+            if (!hit) return null;
+            var hr = hit.getBoundingClientRect();
+            return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
+        """)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def xdotool_click(sb, timeout=10):
-    """兜底：按 iframe 位置用 xdotool 点一下 Turnstile。"""
+    """按 Turnstile 控件坐标用 xdotool 点一下（旧版验证过的方式）。"""
     if os.name == "nt":
         return False
     deadline = time.time() + timeout
     coords = None
     while time.time() < deadline:
-        try:
-            coords = run_js(sb, """
-                function find(root) {
-                    var els = root.querySelectorAll('iframe[src*="challenges.cloudflare.com"], .cf-turnstile');
-                    for (var i = 0; i < els.length; i++) {
-                        var r = els[i].getBoundingClientRect();
-                        if (r.width > 50 && r.height > 20) return els[i];
-                    }
-                    var all = root.querySelectorAll('*');
-                    for (var j = 0; j < all.length; j++) {
-                        if (all[j].shadowRoot) { var f = find(all[j].shadowRoot); if (f) return f; }
-                    }
-                    return null;
-                }
-                var hit = find(document);
-                if (!hit) return null;
-                var r = hit.getBoundingClientRect();
-                return {cx: Math.round(r.x + 30), cy: Math.round(r.y + r.height / 2)};
-            """)
-        except Exception:  # noqa: BLE001
-            coords = None
+        coords = _ts_coords(sb)
         if coords:
             break
         time.sleep(1)
     if not coords:
+        log("无法定位 Turnstile 控件坐标")
         return False
     try:
         geo = run_js(sb, "return [window.screenX||0, window.screenY||0,"
                          "(window.outerHeight||800)-(window.innerHeight||768)].join('|');")
         sx, sy, bar = (int(float(v or 0)) for v in str(geo).split("|"))
         x, y = int(coords["cx"]) + sx, int(coords["cy"]) + sy + bar
+        _activate_window()
         subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)],
                        timeout=5, stderr=subprocess.DEVNULL)
         time.sleep(0.15)
         subprocess.run(["xdotool", "click", "1"], timeout=5, stderr=subprocess.DEVNULL)
         log(f"xdotool 点击 Turnstile ({x},{y})")
+        time.sleep(3)
         return True
     except Exception as e:  # noqa: BLE001
         log(f"xdotool 点击失败: {e}")
@@ -234,9 +279,19 @@ def xdotool_click(sb, timeout=10):
 
 
 def solve_turnstile(sb, tag="Turnstile", timeout=90):
-    """返回 token 字符串；没拿到返回空串。"""
+    """返回 token 字符串；没拿到返回空串。
+
+    点击策略（按顺序）:
+      1) xdotool 按控件坐标点击（需要 _activate_window 提窗口，旧版验证过最可靠）
+      2) sb.cdp.gui_click_x_y 坐标点击
+      3) sb.cdp.click_captcha / sb.uc_gui_click_captcha（最后兜底）
+    """
+    tok = turnstile_token(sb)
+    if tok:
+        return tok
+
     deadline = time.time() + timeout
-    next_click = time.time() + 6
+    next_click = time.time() + 8
     clicks = 0
     while time.time() < deadline:
         tok = turnstile_token(sb)
@@ -245,22 +300,44 @@ def solve_turnstile(sb, tag="Turnstile", timeout=90):
             return tok
         if time.time() >= next_click:
             clicks += 1
-            next_click = time.time() + 12 + random.uniform(0, 3)
-            log(f"第 {clicks} 次尝试触发 {tag}")
-            ok = False
-            # SeleniumBase UC 自带的验证码点击（坐标换算最准）
-            for fn_name in ("uc_gui_click_captcha", "uc_gui_handle_captcha"):
-                fn = getattr(sb, fn_name, None)
-                if fn is None:
-                    continue
+            next_click = time.time() + 10 + random.uniform(0, 3)
+            log(f"第 {clicks} 次尝试点击 {tag}")
+
+            clicked = False
+            # 1) xdotool 坐标点击（最可靠，旧版验证过）
+            if xdotool_click(sb):
+                clicked = True
+
+            # 2) CDP 坐标点击
+            if not clicked:
+                coords = _ts_coords(sb)
                 try:
-                    fn()
-                    ok = True
-                    break
+                    if coords and hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
+                        sb.cdp.gui_click_x_y(int(coords["cx"]), int(coords["cy"]))
+                        log("cdp.gui_click_x_y 已点击 Turnstile")
+                        clicked = True
                 except Exception as e:  # noqa: BLE001
-                    log(f"{fn_name} 不可用: {type(e).__name__}: {str(e)[:120]}")
-            if not ok:
-                xdotool_click(sb)
+                    log(f"cdp.gui_click_x_y 失败: {type(e).__name__}: {str(e)[:120]}")
+
+            # 3) SB 自带兜底
+            if not clicked:
+                for fn_name in ("uc_gui_click_captcha", "uc_gui_handle_captcha"):
+                    fn = getattr(sb, fn_name, None)
+                    if fn is None:
+                        continue
+                    try:
+                        fn()
+                        log(f"{fn_name} 已调用")
+                        clicked = True
+                        break
+                    except Exception as e:  # noqa: BLE001
+                        log(f"{fn_name} 失败: {type(e).__name__}: {str(e)[:120]}")
+                if not clicked and hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
+                    try:
+                        sb.cdp.click_captcha()
+                        log("cdp.click_captcha 已调用")
+                    except Exception as e:  # noqa: BLE001
+                        log(f"cdp.click_captcha 失败: {e}")
         time.sleep(1.5)
     log(f"{tag} 超时未通过")
     return ""

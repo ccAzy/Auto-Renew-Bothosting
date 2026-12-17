@@ -92,21 +92,23 @@ if ! pgrep -f sing-box > /dev/null; then
   exit 1
 fi
 
-# 4) 探活（3 次）
+# 4) 探活（5 次，用 socks5h 让代理端解析 DNS；urltest 需要几秒测速）
 echo "[INFO] 🔧 测试代理连接..."
-for i in 1 2 3; do
-  if curl -x socks5://127.0.0.1:1080 -s --max-time 15 https://api.ipify.org > /dev/null 2>&1; then
+for i in 1 2 3 4 5; do
+  if curl -x socks5h://127.0.0.1:1080 -s --max-time 15 https://api.ipify.org > /dev/null 2>&1; then
     echo "[INFO] ✅ 代理连接成功（订阅自动选优）"
     env_say "IS_PROXY=true"
     env_say "PROXY_SERVER=socks5://127.0.0.1:1080"
     exit 0
   fi
-  echo "[WARN] 🟡 尝试 $i/3..."
+  echo "[WARN] 🟡 尝试 $i/5..."
   sleep 3
 done
 
 echo "[ERROR] ❌ 代理连接失败"
 echo "---- sing-box 日志 ----"
 cat sing-box.log
+echo "---- 诊断：curl socks5h 详情 ----"
+curl -x socks5h://127.0.0.1:1080 -sS --max-time 15 -o /dev/null -w 'http=%{http_code}\n' https://api.ipify.org 2>&1 | tail -3
 env_say "IS_PROXY=false"
 exit 1

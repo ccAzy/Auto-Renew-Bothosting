@@ -415,8 +415,9 @@ def main():
         "type": "urltest",
         "tag": "auto",
         "outbounds": tags,
-        "url": "https://www.gstatic.com/generate_204",
-        "interval": "60s",
+        # Cloudflare 的 204 比 gstatic 更通用（Google 域名在部分节点所在地区被墙）
+        "url": "https://cp.cloudflare.com/generate_204",
+        "interval": "30s",
         "tolerance": 100,
     }
     cfg = {
