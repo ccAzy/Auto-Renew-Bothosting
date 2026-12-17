@@ -58,10 +58,14 @@ def log(msg):
 # 通知
 # --------------------------------------------------------------------------- #
 def masked_email():
-    if "@" not in EMAIL:
-        return EMAIL[:2] + "****"
-    name, domain = EMAIL.split("@", 1)
-    return f"{name[:2]}****{name[-2:]}@{domain}" if len(name) > 4 else f"{name}@{domain}"
+    """极简掩码：只留前两位 + 后两位，不带域名。
+
+    公开仓库的 Actions 日志任何人都能看到，不能暴露邮箱域名。
+    """
+    name = EMAIL.split("@", 1)[0]
+    if len(name) > 4:
+        return f"{name[:2]}****{name[-2:]}"
+    return f"{name[:2]}****" if name else "****"
 
 
 def tg_send(text):
