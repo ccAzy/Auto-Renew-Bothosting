@@ -165,6 +165,22 @@ def drv_of(sb):
     return getattr(sb, "driver", sb)
 
 
+def ensure_connected(sb):
+    """UC 模式点击 Turnstile 后，SeleniumBase 会 disconnect chromedriver；
+    后续任何 driver.* 调用都会 Connection refused（runner 上实测）。
+    这里手动 reconnect（等价于 sb.reconnect()）。
+    """
+    try:
+        if hasattr(sb, "is_connected") and not sb.is_connected():
+            if hasattr(sb, "reconnect"):
+                sb.reconnect()
+            else:
+                drv_of(sb).connect()
+            time.sleep(0.5)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def run_js(sb, script):
     """执行一段 JS。
 
@@ -173,6 +189,7 @@ def run_js(sb, script):
     这也是旧版 app.py 的 js() 里做过的事——新版一度丢了，导致 runner 上
     「无法定位 Turnstile 控件坐标」。
     """
+    ensure_connected(sb)
     try:
         r = sb.execute_script(script)
         return r
@@ -184,6 +201,7 @@ def run_js(sb, script):
 
 
 def browser_fetch(sb, path, method="GET", payload=None):
+    ensure_connected(sb)
     drv = drv_of(sb)
     drv.set_script_timeout(90)
     body = json.dumps(payload) if payload is not None else None
