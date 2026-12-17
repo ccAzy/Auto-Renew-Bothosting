@@ -451,6 +451,7 @@ def read_state(sb):
         return None
     if payload.get("type") == "redirect":
         return None
+    best = None
     for node in payload.get("nodes") or []:
         if not isinstance(node, dict) or node.get("type") != "data":
             continue
@@ -458,16 +459,27 @@ def read_state(sb):
         for el in data:
             if not isinstance(el, dict):
                 continue
-            if "freeRenewalDueAt" not in el and "accountTier" not in el and "subscription" not in el:
+            keys = set(el.keys())
+            if not (keys & {"freeRenewalDueAt", "freeRenewalOpensAt", "accountTier", "subscription", "status"}):
                 continue
             resolved = devalue(data, el)
-            if "subscription" in resolved and isinstance(resolved["subscription"], dict):
-                sub = dict(resolved)
-                sub.update(resolved["subscription"])
-                resolved = sub
-            if "accountTier" in resolved or "freeRenewalDueAt" in resolved:
+            if not isinstance(resolved, dict):
+                continue
+            sub = resolved.get("subscription")
+            if isinstance(sub, dict):
+                merged = dict(resolved)
+                merged.update(sub)
+                resolved = merged
+            # 真正的订阅对象有 freeRenewalDueAt（或 status）；价格表里的 tier 定义只有 accountTier
+            if "freeRenewalDueAt" in resolved or "freeRenewalOpensAt" in resolved:
                 return resolved
-    return None
+            if resolved.get("status") and resolved.get("accountTier"):
+                best = best or resolved
+            elif "accountTier" in resolved and best is None:
+                best = resolved
+    if best is not None and "freeRenewalDueAt" not in best:
+        log(f"read_state 警告: 没找到 freeRenewalDueAt，返回的候选 keys={list(best)[:15]}")
+    return best
 
 
 def fmt_ts(ts):
