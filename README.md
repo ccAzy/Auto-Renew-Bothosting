@@ -16,7 +16,7 @@
 |---------------------|----------|---------------------------------------------------|
 | EMAIL              | ✅ 必填  | 登录和通知使用的Email,必须填写                          |
 | PASSWORD           | ✅ 必填  | 登录密码,必填,在控制台右上角头像里去设置                 |
-| NODE_LINK          | ❌ 可选  | 代理链接（如 vless:// vmess:// trojan:// hysteria2:// tuic:// anytls:// socks5:// )|
+| NODE_LINK          | ❌ 可选  | 代理链接：单节点（vless:// vmess:// trojan:// hysteria2:// tuic:// anytls:// socks5://）或订阅链接（https://...，自动解析多节点、urltest 选延迟最低的）|
 | TG_BOT_TOKEN       | ❌ 可选  | Telegram Bot Token（用于发送通知）                      |
 | TG_CHAT_ID         | ❌ 可选  | Telegram Chat ID（接收通知的用户或群组 ID）              |
 
@@ -32,7 +32,10 @@
 
 ## 注意事项
 * 必填变量必须要填写
-* NODE_LINK支持的代理协议有：vmess,vless,hysteria2,tuic,anytls,socks5等
+* NODE_LINK支持两种写法：
+  * 单节点链接：vless:// vmess:// trojan:// hysteria2:// tuic:// anytls:// socks5://
+  * 订阅链接：https://...（支持 base64 节点列表 / 明文节点列表 / Clash YAML，自动 urltest 选优）
+* 代理连接失败时脚本会自动回落到直连（IS_PROXY=false），不会中断续期
 * 自动续期不代表可以无底线的薅羊毛,不建议多账号
 * cron运行时间不一定准确,得根据实际到期时间修改,可在设置里暂停actions功能再开启
 

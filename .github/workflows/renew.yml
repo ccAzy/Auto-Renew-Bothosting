@@ -2,12 +2,17 @@ name: Auto Renew Bot-hosting
 
 on:
   schedule:
-    - cron: '00 22 */2 * *' # 每天UTC 1点 (北京时间9点, 一般都会推迟),自行根据服务到期时间调整
+    # 免费套餐是 4 天周期，freeRenewalOpensAt 在到期前约 48 小时打开。
+    # 每 6 小时跑一次，保证一定能落进 48h 续期窗口（旧版 */2 天边界太紧，
+    # 再叠加 GitHub cron 延迟容易整轮错过）。脚本自己按状态判断该不该续，
+    # 窗口没开就直接退出，重复跑无副作用。
+    - cron: '0 */6 * * *'
   workflow_dispatch:
 
 jobs:
   Renew-bot:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       actions: write
       contents: read
@@ -24,15 +29,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget
-          pip install seleniumbase requests
+          pip install seleniumbase requests "requests[socks]"
           seleniumbase install chromedriver
 
-      - name: ⚙ 设置代理 (sing-box)
+      - name: ⚙ 设置代理 (sing-box / 订阅自动选优)
         continue-on-error: true
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
         run: |
-          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
+          # 支持三种写法: 不填=直连；单节点链接=vless://...；订阅链接=https://...
+          # 订阅模式会用 urltest 在多个节点里自动挑延迟最低的（解决单节点不通/被墙）
+          bash scripts/setup_proxy_sub.sh
 
       - name: 🚀 运行续期脚本
         env:
@@ -40,6 +47,7 @@ jobs:
           PASSWORD: ${{ secrets.PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          PYTHONUNBUFFERED: '1'
         run: |
           xvfb-run --auto-servernum python3 app.py
 
