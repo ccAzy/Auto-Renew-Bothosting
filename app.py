@@ -166,7 +166,21 @@ def drv_of(sb):
 
 
 def run_js(sb, script):
-    return drv_of(sb).execute_script(script)
+    """执行一段 JS。
+
+    UC 模式下 driver 可能处于断开状态（captcha 期间 SeleniumBase 会 disconnect），
+    这时 sb.driver.execute_script 会抛异常 → 回退到 sb.cdp.evaluate。
+    这也是旧版 app.py 的 js() 里做过的事——新版一度丢了，导致 runner 上
+    「无法定位 Turnstile 控件坐标」。
+    """
+    try:
+        r = sb.execute_script(script)
+        return r
+    except Exception:  # noqa: BLE001
+        try:
+            return sb.cdp.evaluate("(function(){ " + script + " })()")
+        except Exception:  # noqa: BLE001
+            return None
 
 
 def browser_fetch(sb, path, method="GET", payload=None):

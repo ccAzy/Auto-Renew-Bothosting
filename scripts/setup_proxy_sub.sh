@@ -93,15 +93,19 @@ if ! pgrep -f sing-box > /dev/null; then
 fi
 
 # 4) 探活（5 次，用 socks5h 让代理端解析 DNS；urltest 需要几秒测速）
-echo "[INFO] 🔧 测试代理连接..."
+#    注意: 不要用 api.ipify.org 探活（部分节点/地区对它 SSL_ERROR_SYSCALL），
+#    直接探目标站 bot-hosting.net/login，返回 2xx/3xx 才算通。
+probe_url="https://bot-hosting.net/login"
+echo "[INFO] 🔧 测试代理连接 (probe $probe_url)..."
 for i in 1 2 3 4 5; do
-  if curl -x socks5h://127.0.0.1:1080 -s --max-time 15 https://api.ipify.org > /dev/null 2>&1; then
-    echo "[INFO] ✅ 代理连接成功（订阅自动选优）"
+  code=$(curl -x socks5h://127.0.0.1:1080 -s --max-time 15 -o /dev/null -w '%{http_code}' "$probe_url" 2>/dev/null || true)
+  if [[ "$code" =~ ^[23][0-9][0-9]$ ]]; then
+    echo "[INFO] ✅ 代理连接成功（HTTP $code，订阅自动选优）"
     env_say "IS_PROXY=true"
     env_say "PROXY_SERVER=socks5://127.0.0.1:1080"
     exit 0
   fi
-  echo "[WARN] 🟡 尝试 $i/5..."
+  echo "[WARN] 🟡 尝试 $i/5... (HTTP ${code:-000})"
   sleep 3
 done
 
@@ -109,6 +113,6 @@ echo "[ERROR] ❌ 代理连接失败"
 echo "---- sing-box 日志 ----"
 cat sing-box.log
 echo "---- 诊断：curl socks5h 详情 ----"
-curl -x socks5h://127.0.0.1:1080 -sS --max-time 15 -o /dev/null -w 'http=%{http_code}\n' https://api.ipify.org 2>&1 | tail -3
+curl -x socks5h://127.0.0.1:1080 -sS --max-time 15 -o /dev/null -w 'http=%{http_code}\n' "$probe_url" 2>&1 | tail -3
 env_say "IS_PROXY=false"
 exit 1

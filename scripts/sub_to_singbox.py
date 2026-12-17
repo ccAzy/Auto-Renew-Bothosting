@@ -415,8 +415,10 @@ def main():
         "type": "urltest",
         "tag": "auto",
         "outbounds": tags,
-        # Cloudflare 的 204 比 gstatic 更通用（Google 域名在部分节点所在地区被墙）
-        "url": "https://cp.cloudflare.com/generate_204",
+        # 直接测目标站：能访问 Cloudflare 的节点不一定能访问 bot-hosting
+        # （实测 cp.cloudflare.com 204 的节点对 bot-hosting 返回 503；
+        #  用 bot-hosting.net/login 做测速会挑出真正能到目标站的节点）
+        "url": "https://bot-hosting.net/login",
         "interval": "30s",
         "tolerance": 100,
     }
