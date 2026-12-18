@@ -4,17 +4,19 @@ jobs:
   t:
     runs-on: ubuntu-24.04
     permissions:
-      actions: write
+      contents: write
     steps:
-      - name: try set variable
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: test push branch
         run: |
-          echo "--- list"
-          gh api repos/${{ github.repository }}/actions/variables | head -c 300 || true
-          echo
-          echo "--- create"
-          gh api -X POST repos/${{ github.repository }}/actions/variables -f name=TEST_VAR -f value=hello 2>&1 | head -c 300 || true
-          echo
-          echo "--- update"
-          gh api -X PATCH repos/${{ github.repository }}/actions/variables/TEST_VAR -f value=world 2>&1 | head -c 300 || true
+          echo "hello $(date -u +%FT%TZ)" > _t_state.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          blob=$(git hash-object -w _t_state.json)
+          git read-tree --empty
+          git update-index --add --cacheinfo 100644,"$blob",_t_state.json
+          tree=$(git write-tree)
+          commit=$(git commit-tree "$tree" -m "test state commit")
+          git push --force origin "$commit:refs/heads/_test_state" 2>&1 | tail -5
