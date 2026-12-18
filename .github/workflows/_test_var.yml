@@ -1,0 +1,20 @@
+name: _test_var
+on: workflow_dispatch
+jobs:
+  t:
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: try set variable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "--- list"
+          gh api repos/${{ github.repository }}/actions/variables | head -c 300 || true
+          echo
+          echo "--- create"
+          gh api -X POST repos/${{ github.repository }}/actions/variables -f name=TEST_VAR -f value=hello 2>&1 | head -c 300 || true
+          echo
+          echo "--- update"
+          gh api -X PATCH repos/${{ github.repository }}/actions/variables/TEST_VAR -f value=world 2>&1 | head -c 300 || true
