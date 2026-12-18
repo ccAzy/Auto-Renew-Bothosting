@@ -36,8 +36,12 @@
   * 单节点链接：vless:// vmess:// trojan:// hysteria2:// tuic:// anytls:// socks5://
   * 订阅链接：https://...（支持 base64 节点列表 / 明文节点列表 / Clash YAML，自动 urltest 选优）
 * 代理连接失败时脚本会自动回落到直连（IS_PROXY=false），不会中断续期
+* **调度逻辑**：workflow 每小时触发一次，但只是空跑「门禁」——先读 `state` 分支里的 `next_attempt_at`，没到点就直接结束（不装依赖、不登录、不开浏览器）。到点才走完整流程：登录 → 读状态 → 续期 → 把下一轮的 `next_attempt_at` 写回 `state` 分支。
+  * 续期成功后，`next_attempt_at` 设为新一轮的 `freeRenewalOpensAt`（+60s 余量），期间每小时只是空跑。
+  * 失败时按 30 分钟 → 1h → 2h → 4h → 6h 退避，且不会退过 `freeRenewalDueAt`。
+  * 想立刻跑一次完整流程，用 Actions 页面的「Run workflow」（手动 dispatch 会跳过门禁）。
+  * `state` 分支只有 `renew-state.json` 一个文件，由 workflow 自动 force-push 维护，不用手改。
 * 自动续期不代表可以无底线的薅羊毛,不建议多账号
-* cron运行时间不一定准确,得根据实际到期时间修改,可在设置里暂停actions功能再开启
 
 ## ⚠️ 免责声明
 * 本程序仅供学习了解, 非盈利目的，如转载须注明来源。

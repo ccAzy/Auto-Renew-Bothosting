@@ -2,11 +2,11 @@ name: Auto Renew Bot-hosting
 
 on:
   schedule:
-    # 免费套餐是 4 天周期，freeRenewalOpensAt 在到期前约 48 小时打开。
-    # 每 6 小时跑一次，保证一定能落进 48h 续期窗口（旧版 */2 天边界太紧，
-    # 再叠加 GitHub cron 延迟容易整轮错过）。脚本自己按状态判断该不该续，
-    # 窗口没开就直接退出，重复跑无副作用。
-    - cron: '0 */6 * * *'
+    # 每小时触发一次，但只是「门禁」：读 state 分支里的 next_attempt_at，
+    # 没到点就直接结束（不装依赖、不登录、不开浏览器）。到点才走完整续期流程。
+    # 免费套餐 4 天一个周期，freeRenewalOpensAt 在到期前约 48h 打开，
+    # 到点后每小时会试一次，直到续期成功或退避到下次。
+    - cron: '5 * * * *'
   workflow_dispatch:
 
 jobs:
@@ -15,17 +15,32 @@ jobs:
     timeout-minutes: 30
     permissions:
       actions: write
-      contents: read
+      contents: write   # 写 state 分支（下次检查时间）
 
     steps:
       - uses: actions/checkout@v6
 
+      - name: ⏰ 门禁：现在该登录了吗？
+        id: gate
+        run: |
+          # schedule.py due: 到点 → 退出 0；没到 → 退出 1（不登录、不装依赖）
+          if python3 scripts/schedule.py due; then
+            echo "due=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "due=false" >> "$GITHUB_OUTPUT"
+            echo "还没到续期时间，本轮什么都不做。"
+          fi
+          echo "--- 当前 state ---"
+          python3 scripts/schedule.py show || true
+
       - name: ⚙ 设置 Python
+        if: github.event_name == 'workflow_dispatch' || steps.gate.outputs.due == 'true'
         uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
       - name: 🛠️ 安装系统依赖和 Python 依赖
+        if: github.event_name == 'workflow_dispatch' || steps.gate.outputs.due == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget
@@ -33,6 +48,7 @@ jobs:
           seleniumbase install chromedriver
 
       - name: ⚙ 设置代理 (sing-box / 订阅自动选优)
+        if: github.event_name == 'workflow_dispatch' || steps.gate.outputs.due == 'true'
         continue-on-error: true
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
@@ -42,6 +58,7 @@ jobs:
           bash scripts/setup_proxy_sub.sh
 
       - name: 🚀 运行续期脚本
+        if: github.event_name == 'workflow_dispatch' || steps.gate.outputs.due == 'true'
         env:
           EMAIL: ${{ secrets.EMAIL }}
           PASSWORD: ${{ secrets.PASSWORD }}
@@ -65,11 +82,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # 每小时一次门禁空跑，保留最近 10 条（够看到最近一次真正续期的日志），更老的删掉
           runs=$(gh run list --workflow="${{ github.workflow }}" --limit=100 --json databaseId --jq '.[].databaseId')
           count=0
           for run_id in $runs; do
             count=$((count + 1))
-            if [ $count -gt 1 ]; then
+            if [ $count -gt 10 ]; then
               echo "删除运行记录: $run_id"
               gh run delete $run_id || true
             fi

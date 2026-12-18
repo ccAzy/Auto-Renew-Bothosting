@@ -9,6 +9,9 @@ Bot-hosting.net 免费套餐自动续期（修正版）
   3. 直接带 Turnstile token 打 /api/billing/renew-free，拿到 HTTP 状态和 JSON 错误码
      （比如 RENEW_AUTOMATED 会被明确报出来）。
   4. 未到 freeRenewalOpensAt 时不再硬点按钮，直接报倒计时退出。
+  5. 调度：把「下次真正该尝试的时间」写进仓库的 state 分支
+     （scripts/schedule.py）。workflow 每小时触发一次，先跑 schedule.py due
+     做门禁，没到点就直接结束，不装依赖、不登录、不开浏览器。
 
 环境变量：
   EMAIL / PASSWORD            必填
@@ -27,6 +30,18 @@ import time
 
 import requests
 from seleniumbase import SB
+
+_SCRIPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+try:
+    import schedule as sched  # noqa: E402
+except Exception:  # noqa: BLE001
+    sched = None
+
+# 失败重试退避：30min, 1h, 2h, 4h, 6h（封顶 6h）
+RETRY_BASE = 1800
+RETRY_MAX = 6 * 3600
 
 EMAIL = os.environ.get("EMAIL") or ""
 PASSWORD = os.environ.get("PASSWORD") or ""
@@ -629,11 +644,55 @@ def do_renew(sb, state):
 
 
 # --------------------------------------------------------------------------- #
+# 调度状态（写 state 分支）—— 让 workflow 门禁知道下次什么时候才真登录
+# --------------------------------------------------------------------------- #
+def save_schedule(result, next_attempt_at, opens=None, due=None, tier=None, status=None,
+                  fail_count=0):
+    """把调度状态写到 state 分支。失败只记日志，不影响本次续期结果。"""
+    if sched is None:
+        log("schedule.py 不可用，跳过状态写入")
+        return False
+    payload = {
+        "next_attempt_at": int(next_attempt_at),
+        "result": result,
+        "fail_count": int(fail_count),
+        "updated_at": int(time.time()),
+    }
+    if opens:
+        payload["opens_at"] = int(opens)
+    if due:
+        payload["due_at"] = int(due)
+    if tier:
+        payload["tier"] = str(tier)
+    if status:
+        payload["status"] = str(status)
+    try:
+        return sched.write_state(payload)
+    except Exception as e:  # noqa: BLE001
+        log(f"写 state 分支失败: {type(e).__name__}: {str(e)[:200]}")
+        return False
+
+
+def retry_delay(fail_count):
+    """失败退避：30min → 1h → 2h → 4h → 6h（封顶）。"""
+    delay = RETRY_BASE * (2 ** max(0, fail_count - 1))
+    return min(delay, RETRY_MAX)
+
+
+# --------------------------------------------------------------------------- #
 # main
 # --------------------------------------------------------------------------- #
 def main():
     log("=" * 60)
     log(f"Bot-hosting 自动续期 (email={masked_email()})")
+
+    prev = {}
+    if sched is not None:
+        try:
+            prev = sched.read_state() or {}
+        except Exception:  # noqa: BLE001
+            prev = {}
+    prev_fail = int(prev.get("fail_count") or 0) if isinstance(prev, dict) else 0
 
     sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
     if IS_PROXY:
@@ -644,11 +703,19 @@ def main():
 
     with SB(**sb_kwargs) as sb:
         if not login(sb):
+            fc = prev_fail + 1
+            delay = retry_delay(fc)
+            log(f"登录失败，{delay // 60} 分钟后重试 (fail_count={fc})")
+            save_schedule("login_failed", time.time() + delay, fail_count=fc)
             notify("登录失败", error="见 Actions 日志")
             return
 
         state = read_state(sb)
         if not state:
+            fc = prev_fail + 1
+            delay = retry_delay(fc)
+            log(f"读取订阅状态失败，{delay // 60} 分钟后重试 (fail_count={fc})")
+            save_schedule("read_state_failed", time.time() + delay, fail_count=fc)
             notify("读取订阅状态失败")
             return
 
@@ -660,14 +727,20 @@ def main():
 
         log(f"tier={tier} status={status} due={fmt_ts(due)} opens={fmt_ts(opens)}")
         if tier != "free":
+            log("非免费套餐，跳过；12 小时后再看")
+            save_schedule("not_free", now + 12 * 3600, opens=opens, due=due,
+                          tier=tier, status=status, fail_count=0)
             notify("非免费套餐，跳过", extra=f"当前套餐: {tier}", expiry=fmt_ts(due))
             return
         if due and due < now:
             log("到期时间已过，处于宽限期/已暂停，尝试续期复原")
 
         if opens and now < opens:
+            # 正常不会走到这里（门禁已拦），只有手动 dispatch 或服务端改了 opens 才进来
             left = fmt_left(opens - now)
-            log(f"未到可续期时间，还剩 {left}")
+            log(f"未到可续期时间，还剩 {left}；把下次尝试推后到 opens+60s")
+            save_schedule("waiting", opens + 60, opens=opens, due=due,
+                          tier=tier, status=status, fail_count=0)
             notify("未到续期时间", extra=f"可续期时间: {left} 后", expiry=fmt_ts(due))
             return
 
@@ -678,14 +751,30 @@ def main():
         new_opens = parse_ts((fresh or {}).get("freeRenewalOpensAt"))
         if new_due and due and new_due > due:
             log(f"续期成功: {fmt_ts(due)} -> {fmt_ts(new_due)}")
+            # 下次尝试 = 新一轮的 opens（+60s 余量），期间 workflow 只是空跑门禁
+            if new_opens:
+                next_at = new_opens + 60
+            else:
+                next_at = new_due - 3 * 86400 + 60  # 兜底：due 前 3 天 = opens
+            save_schedule("renewed", next_at, opens=new_opens, due=new_due,
+                          tier=tier, status=status, fail_count=0)
             extra = f"到期时间已推进到 {fmt_ts(new_due)}"
             if new_opens:
                 extra += f"\n下次可续期: {fmt_ts(new_opens)}"
             notify("续期成功", extra=extra, expiry=fmt_ts(new_due))
             return
 
-        log(f"续期未生效: ok={ok} detail={detail} err={err}")
+        fc = prev_fail + 1
+        delay = retry_delay(fc)
+        next_at = now + delay
+        # 别退到本次续期窗口之外：最多推到 due（到期前必须再试）
+        if due and next_at > due:
+            next_at = due
+        log(f"续期未生效: ok={ok} detail={detail} err={err}；{int((next_at - now) // 60)} 分钟后再试 "
+            f"(fail_count={fc})")
         dump(sb, "renew_failed")
+        save_schedule("failed", next_at, opens=opens, due=due, tier=tier, status=status,
+                      fail_count=fc)
         notify("续期失败", extra=str(detail)[:200] if detail else "", error=err or "到期时间未变化",
                expiry=fmt_ts(due))
 
