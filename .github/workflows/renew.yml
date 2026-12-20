@@ -44,7 +44,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget
-          pip install seleniumbase requests "requests[socks]"
+          # 钉版本：4.60.4（2026-12-19 发布）在 Linux 上启动 UC/CDP 后 X 状态下 xdotool
+          # mousemove --sync 会超时（Turnstile 点不到）；4.60.3 实测 12-18 连续 3 次成功。
+          pip install "seleniumbase==4.60.3" requests "requests[socks]"
           seleniumbase install chromedriver
 
       - name: ⚙ 设置代理 (sing-box / 订阅自动选优)

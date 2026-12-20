@@ -317,10 +317,12 @@ def xdotool_click(sb, timeout=10):
         sx, sy, bar = (int(float(v or 0)) for v in str(geo).split("|"))
         x, y = int(coords["cx"]) + sx, int(coords["cy"]) + sy + bar
         _activate_window()
-        subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)],
-                       timeout=5, stderr=subprocess.DEVNULL)
+        # 不用 --sync（4.60.4 起 X 状态会卡住 → 5s 超时 → 这一轮就白点了）；
+        # 直接 mousemove + click，超时放宽。
+        subprocess.run(["xdotool", "mousemove", str(x), str(y)],
+                       timeout=8, stderr=subprocess.DEVNULL)
         time.sleep(0.15)
-        subprocess.run(["xdotool", "click", "1"], timeout=5, stderr=subprocess.DEVNULL)
+        subprocess.run(["xdotool", "click", "1"], timeout=8, stderr=subprocess.DEVNULL)
         log(f"xdotool 点击 Turnstile ({x},{y})")
         time.sleep(3)
         return True
