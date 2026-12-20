@@ -12,6 +12,9 @@ Bot-hosting.net 免费套餐自动续期（修正版）
   5. 调度：把「下次真正该尝试的时间」写进仓库的 state 分支
      （scripts/schedule.py）。workflow 每小时触发一次，先跑 schedule.py due
      做门禁，没到点就直接结束，不装依赖、不登录、不开浏览器。
+  6. 登录 Turnstile 连续 2 轮点不出 token → 认为当前出口 IP 被 CF 盯上：
+     通过 sing-box 的 Clash API 把出口从「urltest 自动选优」切到另一个节点
+     （换 IP）重开浏览器再登一次；两轮都不过才判登录失败。用完切回 auto。
 
 环境变量：
   EMAIL / PASSWORD            必填
@@ -27,6 +30,7 @@ import random
 import subprocess
 import sys
 import time
+import urllib.parse
 
 import requests
 from seleniumbase import SB
@@ -57,6 +61,10 @@ IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
 PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "socks5://127.0.0.1:1080"
 HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true"
 DUMP = os.environ.get("DUMP", "false").lower() == "true"
+
+# sing-box 的 Clash API（scripts/sub_to_singbox.py 里配的 127.0.0.1:9090）
+CLASH_API = os.environ.get("CLASH_API", "").strip() or "http://127.0.0.1:9090"
+TURNSTILE_ROTATE_ROUNDS = 2       # 登录 Turnstile 最多换几轮出口
 
 if not (EMAIL and PASSWORD):
     print("未配置 EMAIL / PASSWORD，退出。")
@@ -96,6 +104,94 @@ def tg_send(text):
         log(f"Telegram 通知已发送 ({r.status_code})")
     except Exception as e:  # noqa: BLE001
         log(f"Telegram 发送失败: {e}")
+
+
+# --------------------------------------------------------------------------- #
+# 换出口（sing-box Clash API）—— 只在登录 Turnstile 点不出 token 时用
+# --------------------------------------------------------------------------- #
+def clash_get(path, timeout=5):
+    try:
+        r = requests.get(CLASH_API + path, timeout=timeout)
+        if r.status_code == 200:
+            return r.json()
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def clash_pick(name, timeout=5):
+    """把 selector 'pick' 切到指定节点（'auto' 或 'n0'…）；成功返回 True。"""
+    try:
+        r = requests.put(CLASH_API + "/proxies/pick",
+                         json={"name": name}, timeout=timeout)
+        return r.status_code in (200, 204)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def clash_now():
+    d = clash_get("/proxies/pick")
+    return (d or {}).get("now") or ""
+
+
+def auto_now():
+    """urltest 现在选的节点（auto 的 now）。"""
+    d = clash_get("/proxies/auto")
+    return (d or {}).get("now") or ""
+
+
+def clash_node_tags():
+    """selector 里可选的节点 tag（排除 auto 自己）。"""
+    d = clash_get("/proxies/pick")
+    return [t for t in ((d or {}).get("all") or []) if t != "auto"]
+
+
+def clash_delays(tags, url="https://bot-hosting.net/login", timeout_ms=3000, timeout=15):
+    """测节点延迟（毫秒），返回 {tag: delay}；不通的节点不在结果里。
+
+    先试 group 的批量测速（一次返回所有节点，实测 ~3s）——sing-box 有；
+    没有就退化为逐个 /proxies/<tag>/delay。
+    """
+    q = urllib.parse.urlencode({"timeout": timeout_ms, "url": url})
+    g = clash_get(f"/group/pick/delay?{q}", timeout=timeout)
+    if isinstance(g, dict) and g:
+        return {t: int(v) for t, v in g.items()
+                if t in tags and isinstance(v, (int, float)) and v >= 0}
+    out = {}
+    for t in tags:
+        d = clash_get(f"/proxies/{urllib.parse.quote(t)}/delay?{q}", timeout=timeout)
+        if d and isinstance(d.get("delay"), (int, float)):
+            out[t] = int(d["delay"])
+    return out
+
+
+def rotate_exit(tried):
+    """换一个没试过的节点当出口；返回换上的节点 tag（失败/没得换返回 ""）。
+
+    tried: 已试过的节点集合（本函数会往里加）。
+    策略：把所有节点按「对 bot-hosting 的延迟」测一遍 → 快的优先，
+    跳过已试过的 → 切过去。没有任何可用节点就返回空，让 caller 保持 auto。
+    """
+    if not IS_PROXY:
+        log("未用代理，没法换出口")
+        return ""
+    tags = clash_node_tags()
+    if not tags:
+        log("Clash API 不可用或没有可选节点，保持 auto")
+        return ""
+    delays = clash_delays(tags)
+    log(f"换出口：{len(tags)} 个节点中 {len(delays)} 个可测通")
+    if not delays:
+        return ""
+    for tag, delay in sorted(delays.items(), key=lambda kv: kv[1]):
+        if tag in tried:
+            continue
+        if clash_pick(tag):
+            tried.add(tag)
+            log(f"换出口 → {tag}（延迟 {delay}ms，当前 now={clash_now()}）")
+            return tag
+    log("没有没试过的可用节点了")
+    return ""
 
 
 def notify(status, extra="", error="", expiry=""):
@@ -684,33 +780,15 @@ def retry_delay(fail_count):
 # --------------------------------------------------------------------------- #
 # main
 # --------------------------------------------------------------------------- #
-def main():
-    log("=" * 60)
-    log(f"Bot-hosting 自动续期 (email={masked_email()})")
+class LoginFailed(Exception):
+    """本轮登录没成（Turnstile 没过等）：跳出 with SB 块，交给 main 决定换出口重试。"""
 
-    prev = {}
-    if sched is not None:
-        try:
-            prev = sched.read_state() or {}
-        except Exception:  # noqa: BLE001
-            prev = {}
-    prev_fail = int(prev.get("fail_count") or 0) if isinstance(prev, dict) else 0
 
-    sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
-    if IS_PROXY:
-        sb_kwargs["proxy"] = PROXY_SERVER
-        log(f"使用代理 {PROXY_SERVER}")
-    else:
-        log("未使用代理，直连")
-
+def run_attempt(sb_kwargs, prev_fail):
+    """开一次浏览器走完整流程：登录 → 读状态 → 续期/等待 → 写 state。"""
     with SB(**sb_kwargs) as sb:
         if not login(sb):
-            fc = prev_fail + 1
-            delay = retry_delay(fc)
-            log(f"登录失败，{delay // 60} 分钟后重试 (fail_count={fc})")
-            save_schedule("login_failed", time.time() + delay, fail_count=fc)
-            notify("登录失败", error="见 Actions 日志")
-            return
+            raise LoginFailed()
 
         state = read_state(sb)
         if not state:
@@ -779,6 +857,64 @@ def main():
                       fail_count=fc)
         notify("续期失败", extra=str(detail)[:200] if detail else "", error=err or "到期时间未变化",
                expiry=fmt_ts(due))
+
+
+def main():
+    log("=" * 60)
+    log(f"Bot-hosting 自动续期 (email={masked_email()})")
+
+    prev = {}
+    if sched is not None:
+        try:
+            prev = sched.read_state() or {}
+        except Exception:  # noqa: BLE001
+            prev = {}
+    prev_fail = int(prev.get("fail_count") or 0) if isinstance(prev, dict) else 0
+
+    sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
+    if IS_PROXY:
+        sb_kwargs["proxy"] = PROXY_SERVER
+        log(f"使用代理 {PROXY_SERVER}")
+    else:
+        log("未使用代理，直连")
+
+    # 登录 Turnstile 点不出 token 时：换一个出口节点重开浏览器再登。
+    # 第 1 轮用 urltest 的 auto；一轮不过 → rotate_exit() 切到另一个节点 → 再来一轮。
+    tried = set()
+    if IS_PROXY:
+        pick = clash_now()
+        auto = auto_now()
+        log(f"Clash API pick={pick or '?'} auto={auto or '?'}")
+        if pick and pick != "auto":
+            tried.add(pick)
+        if auto:
+            tried.add(auto)   # auto 刚选的这个节点多半就是被 CF 盯上的那个，别又切回去
+
+    last_error = ""
+    for rnd in range(1, TURNSTILE_ROTATE_ROUNDS + 1):
+        try:
+            run_attempt(sb_kwargs, prev_fail)
+            if IS_PROXY and rnd > 1:
+                clash_pick("auto")   # 换过节点才需要切回自动
+            return
+        except LoginFailed:
+            last_error = "见 Actions 日志"
+            if rnd >= TURNSTILE_ROTATE_ROUNDS:
+                break
+            log(f"登录失败（第 {rnd} 轮）。准备换出口再试…")
+            new_tag = rotate_exit(tried)
+            if not new_tag:
+                log("换不到别的节点，放弃换出口")
+                break
+
+    if IS_PROXY and tried:
+        clash_pick("auto")
+
+    fc = prev_fail + 1
+    delay = retry_delay(fc)
+    log(f"登录失败，{delay // 60} 分钟后重试 (fail_count={fc})")
+    save_schedule("login_failed", time.time() + delay, fail_count=fc)
+    notify("登录失败", error=last_error)
 
 
 if __name__ == "__main__":

@@ -8,8 +8,9 @@
   - http(s):// 订阅链接 → 自动识别: base64 节点列表 / 明文节点列表 / Clash YAML(proxies:)
   - 单个节点链接: vless:// vmess:// trojan:// hysteria2:// tuic:// anytls:// socks5://
 
-输出: sing-box config JSON；outbounds = 全部节点 + 一个 urltest(tag=auto)，
-      route.final = auto（sing-box 会按延迟最低自动选一个可用节点）。
+输出: sing-box config JSON；outbounds = 全部节点 + urltest(tag=auto) + selector(tag=pick)，
+      route.final = pick（默认选 auto，sing-box 会按延迟最低自动选一个可用节点；
+      需要换节点时 app.py 通过 Clash API 把 pick 切到某个具体节点）。
 """
 import base64
 import json
@@ -422,14 +423,24 @@ def main():
         "interval": "30s",
         "tolerance": 100,
     }
+    # selector：默认 auto（urltest 自动选优）；app.py 遇到 Turnstile 不放行时，
+    # 通过 Clash API 把 pick 切到某一个具体节点（换出口 IP 再试），其余时刻保持 auto。
+    selector = {
+        "type": "selector",
+        "tag": "pick",
+        "outbounds": ["auto"] + tags,
+        "default": "auto",
+    }
     cfg = {
         "log": {"level": "warn"},
         "inbounds": [
             {"type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": 1080},
             {"type": "http", "tag": "http-in", "listen": "127.0.0.1", "listen_port": 1081},
         ],
-        "outbounds": outs + [urltest],
-        "route": {"final": "auto"},
+        "outbounds": outs + [urltest, selector],
+        "route": {"final": "pick"},
+        # Clash API：给 app.py 用来切节点 / 查当前节点（只监听本机，runner 内使用）
+        "experimental": {"clash_api": {"external_controller": "127.0.0.1:9090"}},
     }
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=1)
