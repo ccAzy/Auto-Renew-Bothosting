@@ -593,6 +593,40 @@ def _fp_probe(sb):
         log(f"webrtc 探针失败: {type(e).__name__}: {str(e)[:160]}")
 
 
+def _exit_geo():
+    """通过当前代理查出口 IP 的归属地/时区（失败返回 {}）。"""
+    if not IS_PROXY:
+        return {}
+    try:
+        r = requests.get("https://ipinfo.io/json",
+                         proxies={"http": PROXY_SERVER, "https": PROXY_SERVER}, timeout=12)
+        if r.status_code == 200:
+            return r.json()
+        log(f"ipinfo HTTP {r.status_code}")
+    except Exception as e:  # noqa: BLE001
+        log(f"ipinfo 查询失败: {type(e).__name__}: {str(e)[:120]}")
+    return {}
+
+
+def _apply_tz(sb):
+    """把浏览器时区改成出口 IP 所在时区（CDP Emulation.setTimezoneOverride）。
+
+    之前 runner 上是 UTC、en-US，出口却在别的时区 —— 时区和 IP 归属地对不上是常见的
+    代理/机房特征。拿不到 geo 就退回 Asia/Shanghai（手动登录那台机器的时区）。
+    """
+    geo = _exit_geo()
+    tz = (geo or {}).get("timezone") or "Asia/Shanghai"
+    try:
+        ensure_connected(sb)
+        drv_of(sb).execute_cdp_cmd("Emulation.setTimezoneOverride", {"timezoneId": tz})
+        log(f"出口 geo: ip={geo.get('ip')} country={geo.get('country')} city={geo.get('city')} "
+            f"org={str(geo.get('org'))[:40]} → 浏览器时区设为 {tz}")
+        return tz
+    except Exception as e:  # noqa: BLE001
+        log(f"设置时区失败: {type(e).__name__}: {str(e)[:120]}")
+        return None
+
+
 def _human_mouse_move(drv, x, y):
     """拟人鼠标轨迹：从屏幕内随机起点分 18~26 步 ease-out 移到 (x, y)，带轻微抖动。
 
@@ -976,6 +1010,7 @@ def login(sb):
 def _login_inner(sb):
     log(f"打开 {LOGIN_URL}")
     sb.open(LOGIN_URL)
+    _apply_tz(sb)          # 时区对齐出口 IP（在 Turnstile 渲染之前设好）
     sb.wait_for_element_visible("#email", timeout=40)
     sb.sleep(1)
     _install_ts_hook(sb)
