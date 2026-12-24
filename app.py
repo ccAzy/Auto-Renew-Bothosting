@@ -65,7 +65,8 @@ DUMP = os.environ.get("DUMP", "false").lower() == "true"
 
 # sing-box 的 Clash API（scripts/sub_to_singbox.py 里配的 127.0.0.1:9090）
 CLASH_API = os.environ.get("CLASH_API", "").strip() or "http://127.0.0.1:9090"
-TURNSTILE_ROTATE_ROUNDS = 2       # 登录 Turnstile 最多换几轮出口
+TURNSTILE_ROTATE_ROUNDS = 6       # 登录 Turnstile 最多换几轮出口（每轮换一个节点）
+LOGIN_TS_TIMEOUT = 90             # 每轮登录 Turnstile 的预算（秒）；90s ≈ 2 遍候选偏移扫描
 
 # Turnstile 复选框在控件盒子里的横向候选偏移（px，相对盒子左边缘）。
 # 2026-12-24 实测（Chrome 159，控件盒子 300×71）：复选框画在 hr.x+9 .. hr.x+32，
@@ -623,7 +624,7 @@ def solve_turnstile(sb, tag="Turnstile", timeout=90):
             elif not shot_after_sweep:
                 # 一整轮候选偏移都点完了还没 token：截一张控件当前的样子
                 shot_after_sweep = True
-                _ts_shot(sb, slug + "_after_sweep")
+                _ts_shot(sb, f"{slug}_after_sweep_{time.strftime('%H%M%S')}")
 
             # 2) CDP/pyautogui 坐标点击（gui_click_x_y 走 pyautogui，用的是屏幕坐标）
             if not clicked:
@@ -823,7 +824,7 @@ def login(sb):
     sb.update_text("#ea-password", PASSWORD)
     sb.sleep(0.5)
 
-    token = solve_turnstile(sb, "登录 Turnstile", timeout=120)
+    token = solve_turnstile(sb, "登录 Turnstile", timeout=LOGIN_TS_TIMEOUT)
     if not token:
         dump(sb, "login_turnstile_fail")
         return False
@@ -1066,6 +1067,8 @@ def main():
 
     last_error = ""
     for rnd in range(1, TURNSTILE_ROTATE_ROUNDS + 1):
+        if IS_PROXY:
+            log(f"—— 第 {rnd}/{TURNSTILE_ROTATE_ROUNDS} 轮，出口 pick={clash_now() or '?'} auto={auto_now() or '?'}")
         try:
             run_attempt(sb_kwargs, prev_fail)
             if IS_PROXY and rnd > 1:
@@ -1075,7 +1078,7 @@ def main():
             last_error = "见 Actions 日志"
             if rnd >= TURNSTILE_ROTATE_ROUNDS:
                 break
-            log(f"登录失败（第 {rnd} 轮）。准备换出口再试…")
+            log(f"登录失败（第 {rnd}/{TURNSTILE_ROTATE_ROUNDS} 轮）。准备换出口再试…")
             new_tag = rotate_exit(tried)
             if not new_tag:
                 log("换不到别的节点，放弃换出口")
