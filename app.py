@@ -464,12 +464,14 @@ def wait_token(sb, seconds):
 # --------------------------------------------------------------------------- #
 # 诊断探针（只读，不改流程）：Turnstile error-callback 错误码 + 浏览器指纹 + WebRTC
 # --------------------------------------------------------------------------- #
-# 纯被动监听：Turnstile 的挑战 iframe 会往父窗口 postMessage（状态/错误码都在里面）。
+# 纯被动监听：Turnstile 的挑战 iframe 会往父窗口 postMessage（init / interactiveBegin /
+# complete / 以及失败时的事件和错误码都在里面）。在页面加载后、提交邮箱前用 run_js 注入
+# （页面函数体形式，末尾 return 给 run_js 读回来）。
 # 不碰 window.turnstile —— 试过用 defineProperty 劫持它，api.js 里 `"turnstile" in window`
-# 为 true 会误判「已加载过」，控件直接不渲染，所以改成只听消息、不拦任何东西。
+# 为 true 会误判「已加载过」，控件直接不渲染；也试过 Page.addScriptToEvaluateOnNewDocument，
+# 在 chromedriver + UC 模式下没生效（window.__tsDiag 读出来是 null），所以改成 run_js 注入。
 TS_HOOK_JS = r"""
-(function(){
-  if (window.__tsDiag) return;
+if (!window.__tsDiag) {
   window.__tsDiag = {msgs: []};
   window.addEventListener('message', function(e){
     try {
@@ -483,7 +485,8 @@ TS_HOOK_JS = r"""
       if (window.__tsDiag.msgs.length > 60) window.__tsDiag.msgs.shift();
     } catch(err) {}
   }, true);
-})();
+}
+return JSON.stringify(window.__tsDiag);
 """
 
 FP_JS = r"""
@@ -529,14 +532,13 @@ try {
 
 
 def _install_ts_hook(sb):
-    """在页面脚本执行前挂上 Turnstile 诊断 hook（截 error-callback 的错误码）。"""
+    """在页面里挂一个被动 postMessage 监听，记录 Turnstile 挑战 iframe 发来的事件。"""
     try:
-        ensure_connected(sb)
-        drv_of(sb).execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": TS_HOOK_JS})
-        log("Turnstile 诊断 hook 已安装")
+        r = run_js(sb, TS_HOOK_JS)
+        log(f"Turnstile 诊断监听已安装: {str(r)[:120]}")
         return True
     except Exception as e:  # noqa: BLE001
-        log(f"安装 Turnstile 诊断 hook 失败: {type(e).__name__}: {str(e)[:160]}")
+        log(f"安装 Turnstile 诊断监听失败: {type(e).__name__}: {str(e)[:160]}")
         return False
 
 
@@ -917,11 +919,11 @@ def dump(sb, tag):
 
 
 def login(sb):
-    _install_ts_hook(sb)
     log(f"打开 {LOGIN_URL}")
     sb.open(LOGIN_URL)
     sb.wait_for_element_visible("#email", timeout=40)
     sb.sleep(1)
+    _install_ts_hook(sb)
 
     # 第一步：填邮箱 → Continue with email
     sb.update_text("#email", EMAIL)
@@ -1162,7 +1164,11 @@ def main():
             prev = {}
     prev_fail = int(prev.get("fail_count") or 0) if isinstance(prev, dict) else 0
 
-    sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
+    # chromium_arg: runner 上没有 GPU，Chrome 137+ 默认不给软件 WebGL 兜底 → 指纹里 WebGL
+    # 直接是 "none"（run 50 实测），这对 CF 的 Turnstile 是个很明显的机器特征。
+    # --enable-unsafe-swiftshader 让 WebGL 走 SwiftShader 软件渲染，至少不是「没有 WebGL」。
+    sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US",
+                 "chromium_arg": "--enable-unsafe-swiftshader"}
     if IS_PROXY:
         sb_kwargs["proxy"] = PROXY_SERVER
         log(f"使用代理 {PROXY_SERVER}")
@@ -1208,7 +1214,8 @@ def main():
     if IS_PROXY:
         log("代理节点都没过 Turnstile，最后试一次直连（不走代理）…")
         try:
-            run_attempt({"uc": True, "headless": HEADLESS, "locale_code": "en-US"}, prev_fail)
+            run_attempt({"uc": True, "headless": HEADLESS, "locale_code": "en-US",
+                         "chromium_arg": "--enable-unsafe-swiftshader"}, prev_fail)
             return
         except LoginFailed:
             log("直连也没过 Turnstile")
