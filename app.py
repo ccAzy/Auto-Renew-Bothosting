@@ -66,6 +66,13 @@ DUMP = os.environ.get("DUMP", "false").lower() == "true"
 CLASH_API = os.environ.get("CLASH_API", "").strip() or "http://127.0.0.1:9090"
 TURNSTILE_ROTATE_ROUNDS = 2       # 登录 Turnstile 最多换几轮出口
 
+# Turnstile 复选框在控件盒子里的横向候选偏移（px，相对盒子左边缘）。
+# 2026-12-24 实测（Chrome 159，控件盒子 300×71）：复选框画在 hr.x+9 .. hr.x+32，
+# 中心 ≈ hr.x+20；旧版 300×65 布局中心在 hr.x+30 附近。点偏一点单击会被直接吞掉
+# （控件毫无反应、也不报错），所以按候选偏移逐个点、每点一次看一眼 token，点中即停。
+TS_CLICK_OFFSETS = (20, 16, 24, 28, 12, 30, 32, 22, 26, 18, 34, 36)
+TS_CLICK_SETTLE = 3.5             # 每次点击后轮询 token 的秒数
+
 if not (EMAIL and PASSWORD):
     print("未配置 EMAIL / PASSWORD，退出。")
     sys.exit(1)
@@ -354,8 +361,19 @@ def _activate_window():
         pass
 
 
-def _ts_coords(sb):
-    """定位 Turnstile 控件坐标（含 shadowRoot 与隐藏 input 的兜底）。"""
+def _ts_box(sb):
+    """定位 Turnstile 控件盒子（视口坐标）→ {"x","y","w","h"}；找不到返回 None。
+
+    2026-12 起 Cloudflare 把 Turnstile 的 iframe 挪进了 closed shadow root：
+    light DOM 里没有 iframe / .cf-turnstile，只剩一个 0×0 的隐藏
+    input[name="cf-turnstile-response"]。closed shadow root 用 el.shadowRoot 取不到，
+    所以 findWidget() 现在基本找不到东西，真正管用的是 boxFromTokenInput()：
+    隐藏 input 的 parentElement 就是 Turnstile 自己建的控件容器 div（实测 300×71）。
+
+    只认 parentElement 这一层：再往上就是页面自己的 400 宽 flex 包装层，拿它当
+    盒子算出来的点在控件左边缘外侧（run 41 前 7 次点 (490,604) 就是这么来的）。
+    控件还没渲染完时容器是塌的（宽高接近 0）→ 当作没找到，等下一轮再取。
+    """
     try:
         return run_js(sb, """
             function findWidget(root) {
@@ -377,51 +395,67 @@ def _ts_coords(sb):
             function boxFromTokenInput() {
                 var el = document.querySelector('input[name="cf-turnstile-response"]');
                 var cur = el ? el.parentElement : null;
-                for (var k = 0; k < 6 && cur; k++) {
-                    var r = cur.getBoundingClientRect();
-                    if (r.width > 100 && r.width < 600 && r.height > 30 && r.height < 140) return cur;
-                    cur = cur.parentElement;
-                }
+                if (!cur) return null;
+                var r = cur.getBoundingClientRect();
+                if (r.width >= 100 && r.width <= 600 && r.height >= 30 && r.height <= 140) return cur;
                 return null;
             }
-            var hit = findWidget(document) || boxFromTokenInput();
+            var hit = boxFromTokenInput() || findWidget(document);
             if (!hit) return null;
             var hr = hit.getBoundingClientRect();
-            return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
+            return {x: Math.round(hr.x), y: Math.round(hr.y),
+                    w: Math.round(hr.width), h: Math.round(hr.height)};
         """)
     except Exception:  # noqa: BLE001
         return None
 
 
 def xdotool_click(sb, timeout=10):
-    """按 Turnstile 控件坐标用 xdotool 点一下（旧版验证过的方式）。"""
+    """按 Turnstile 控件盒子用 xdotool 点复选框；点出 token 返回 True。
+
+    以前写死一个点 hr.x+30：实测那个点压在复选框右边缘（盒子 x+9..x+32）上，
+    时灵时不灵，而且第一下经常被吞。现在沿复选框横向扫一串候选偏移，每点一次
+    轮询 token，拿到就收工；全都点完还没有 token 就返回 False，交给后面的兜底。
+    """
     if os.name == "nt":
         return False
     deadline = time.time() + timeout
-    coords = None
+    box = None
     while time.time() < deadline:
-        coords = _ts_coords(sb)
-        if coords:
+        box = _ts_box(sb)
+        if box:
             break
         time.sleep(1)
-    if not coords:
+    if not box:
         log("无法定位 Turnstile 控件坐标")
         return False
     try:
         geo = run_js(sb, "return [window.screenX||0, window.screenY||0,"
                          "(window.outerHeight||800)-(window.innerHeight||768)].join('|');")
         sx, sy, bar = (int(float(v or 0)) for v in str(geo).split("|"))
-        x, y = int(coords["cx"]) + sx, int(coords["cy"]) + sy + bar
         _activate_window()
-        # 不用 --sync（4.60.4 起 X 状态会卡住 → 5s 超时 → 这一轮就白点了）；
-        # 直接 mousemove + click，超时放宽。
-        subprocess.run(["xdotool", "mousemove", str(x), str(y)],
-                       timeout=8, stderr=subprocess.DEVNULL)
-        time.sleep(0.15)
-        subprocess.run(["xdotool", "click", "1"], timeout=8, stderr=subprocess.DEVNULL)
-        log(f"xdotool 点击 Turnstile ({x},{y})")
-        time.sleep(3)
-        return True
+        cy = int(round(box["y"] + box["h"] / 2.0))
+        log(f"Turnstile 控件盒子 x={box['x']} y={box['y']} {box['w']}x{box['h']}")
+        for dx in TS_CLICK_OFFSETS:
+            if turnstile_token(sb):
+                return True
+            x, y = int(box["x"]) + dx + sx, cy + sy + bar
+            # 不用 --sync（4.60.4 起 X 状态会卡住 → 5s 超时 → 这一轮就白点了）；
+            # 直接 mousemove + click，超时放宽。
+            subprocess.run(["xdotool", "mousemove", str(x), str(y)],
+                           timeout=8, stderr=subprocess.DEVNULL)
+            time.sleep(0.15)
+            subprocess.run(["xdotool", "click", "1"], timeout=8, stderr=subprocess.DEVNULL)
+            log(f"xdotool 点击 Turnstile ({x},{y}) dx={dx}")
+            # 点中后 CF 一般 1~2s 回 token；等一下没出再换下一个偏移
+            t_end = time.time() + TS_CLICK_SETTLE
+            while time.time() < t_end:
+                time.sleep(0.3)
+                if turnstile_token(sb):
+                    log(f"Turnstile token 已拿到（dx={dx}）")
+                    return True
+        log("候选偏移都点过了，还没拿到 token")
+        return False
     except Exception as e:  # noqa: BLE001
         log(f"xdotool 点击失败: {e}")
         return False
@@ -457,12 +491,13 @@ def solve_turnstile(sb, tag="Turnstile", timeout=90):
             if xdotool_click(sb):
                 clicked = True
 
-            # 2) CDP 坐标点击
+            # 2) CDP 坐标点击（同样瞄复选框中心，而不是盒子右边缘）
             if not clicked:
-                coords = _ts_coords(sb)
+                box = _ts_box(sb)
                 try:
-                    if coords and hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
-                        sb.cdp.gui_click_x_y(int(coords["cx"]), int(coords["cy"]))
+                    if box and hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
+                        sb.cdp.gui_click_x_y(int(box["x"]) + TS_CLICK_OFFSETS[0],
+                                             int(round(box["y"] + box["h"] / 2.0)))
                         log("cdp.gui_click_x_y 已点击 Turnstile")
                         clicked = True
                 except Exception as e:  # noqa: BLE001
@@ -488,7 +523,7 @@ def solve_turnstile(sb, tag="Turnstile", timeout=90):
                     except Exception as e:  # noqa: BLE001
                         log(f"cdp.click_captcha 失败: {e}")
         time.sleep(1.5)
-    log(f"{tag} 超时未通过")
+    log(f"{tag} 超时未通过（控件盒子={_ts_box(sb)}）")
     return ""
 
 
