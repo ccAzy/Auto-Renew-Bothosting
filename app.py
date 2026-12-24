@@ -24,6 +24,7 @@ Bot-hosting.net 免费套餐自动续期（修正版）
   DUMP                        设为 1 时失败会存截图/HTML 到 debug/
 """
 
+import base64
 import json
 import os
 import random
@@ -111,6 +112,25 @@ def tg_send(text):
         log(f"Telegram 通知已发送 ({r.status_code})")
     except Exception as e:  # noqa: BLE001
         log(f"Telegram 发送失败: {e}")
+
+
+def tg_send_photo(path, caption=""):
+    """把一张本地 PNG 发到同一个 Telegram 会话（诊断截图用）。"""
+    if not (TG_BOT_TOKEN and TG_CHAT_ID):
+        return False
+    try:
+        with open(path, "rb") as f:
+            r = requests.post(
+                f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
+                data={"chat_id": TG_CHAT_ID, "caption": caption[:900]},
+                files={"photo": (os.path.basename(path), f, "image/png")},
+                timeout=20,
+            )
+        log(f"Telegram 截图已发送 ({r.status_code})")
+        return r.status_code == 200
+    except Exception as e:  # noqa: BLE001
+        log(f"Telegram 截图发送失败: {e}")
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -461,6 +481,44 @@ def xdotool_click(sb, timeout=10):
         return False
 
 
+def _ts_shot(sb, name):
+    """诊断：把 Turnstile 控件那一小块（盒子 + 8px 边）截图存到 ts_debug/ 并发 TG。
+
+    只截控件区域，不含邮箱/密码输入框，公开仓库里当 artifact 上传也不会泄露账号。
+    用来区分两种失败：控件还停在「Verify you are human」（点击没被识别） vs
+    控件显示转圈 / 报错 / 空白（CF 在拒这个出口）。
+    """
+    box = _ts_box(sb)
+    if not box:
+        log(f"ts_shot[{name}]: 没找到控件盒子，跳过截图")
+        return None
+    try:
+        ensure_connected(sb)
+        drv = drv_of(sb)
+        clip = {"x": max(0, box["x"] - 8), "y": max(0, box["y"] - 8),
+                "width": box["w"] + 16, "height": box["h"] + 16, "scale": 2}
+        res = drv.execute_cdp_cmd("Page.captureScreenshot", {"format": "png", "clip": clip})
+        png = base64.b64decode(res["data"])
+        os.makedirs("ts_debug", exist_ok=True)
+        path = f"ts_debug/{name}.png"
+        with open(path, "wb") as f:
+            f.write(png)
+        tok = turnstile_token(sb)
+        log(f"ts_shot[{name}]: 已保存 {path} ({len(png)} bytes) 盒子={box} token长度={len(tok)}")
+        tg_send_photo(path, f"Turnstile 控件截图 [{name}] 盒子={box} token长度={len(tok)}")
+        # 同一张图再按 base64 分块打进 Actions 日志（只含控件区域，不含账号信息），
+        # 这样不用改 workflow / 传 artifact 也能把截图取出来看。
+        b64 = base64.b64encode(png).decode("ascii")
+        chunk = 800
+        total = (len(b64) + chunk - 1) // chunk
+        for i in range(total):
+            log(f"TS_SHOT_B64[{name}] {i + 1}/{total} {b64[i * chunk:(i + 1) * chunk]}")
+        return path
+    except Exception as e:  # noqa: BLE001
+        log(f"ts_shot[{name}] 失败: {type(e).__name__}: {str(e)[:200]}")
+        return None
+
+
 def solve_turnstile(sb, tag="Turnstile", timeout=90):
     """返回 token 字符串；没拿到返回空串。
 
@@ -476,6 +534,8 @@ def solve_turnstile(sb, tag="Turnstile", timeout=90):
     deadline = time.time() + timeout
     next_click = time.time() + 8
     clicks = 0
+    shot_after_sweep = False
+    slug = "login" if "登录" in tag else "renew"
     while time.time() < deadline:
         tok = turnstile_token(sb)
         if tok:
@@ -490,14 +550,21 @@ def solve_turnstile(sb, tag="Turnstile", timeout=90):
             # 1) xdotool 坐标点击（最可靠，旧版验证过）
             if xdotool_click(sb):
                 clicked = True
+            elif not shot_after_sweep:
+                # 一整轮候选偏移都点完了还没 token：截一张控件当前的样子
+                shot_after_sweep = True
+                _ts_shot(sb, slug + "_after_sweep")
 
-            # 2) CDP 坐标点击（同样瞄复选框中心，而不是盒子右边缘）
+            # 2) CDP/pyautogui 坐标点击（gui_click_x_y 走 pyautogui，用的是屏幕坐标）
             if not clicked:
                 box = _ts_box(sb)
                 try:
                     if box and hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
-                        sb.cdp.gui_click_x_y(int(box["x"]) + TS_CLICK_OFFSETS[0],
-                                             int(round(box["y"] + box["h"] / 2.0)))
+                        geo = run_js(sb, "return [window.screenX||0, window.screenY||0,"
+                                         "(window.outerHeight||800)-(window.innerHeight||768)].join('|');")
+                        sx, sy, bar = (int(float(v or 0)) for v in str(geo).split("|"))
+                        sb.cdp.gui_click_x_y(int(box["x"]) + TS_CLICK_OFFSETS[0] + sx,
+                                             int(round(box["y"] + box["h"] / 2.0)) + sy + bar)
                         log("cdp.gui_click_x_y 已点击 Turnstile")
                         clicked = True
                 except Exception as e:  # noqa: BLE001
@@ -524,6 +591,8 @@ def solve_turnstile(sb, tag="Turnstile", timeout=90):
                         log(f"cdp.click_captcha 失败: {e}")
         time.sleep(1.5)
     log(f"{tag} 超时未通过（控件盒子={_ts_box(sb)}）")
+    if not shot_after_sweep:
+        _ts_shot(sb, slug + "_timeout")
     return ""
 
 
