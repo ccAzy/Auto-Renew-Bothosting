@@ -65,7 +65,7 @@ DUMP = os.environ.get("DUMP", "false").lower() == "true"
 
 # sing-box 的 Clash API（scripts/sub_to_singbox.py 里配的 127.0.0.1:9090）
 CLASH_API = os.environ.get("CLASH_API", "").strip() or "http://127.0.0.1:9090"
-TURNSTILE_ROTATE_ROUNDS = 6       # 登录 Turnstile 最多换几轮出口（每轮换一个节点）
+TURNSTILE_ROTATE_ROUNDS = 2       # 登录 Turnstile 最多换几轮出口（每轮换一个节点）——诊断跑临时调小，之后改回 6
 LOGIN_TS_TIMEOUT = 90             # 每轮登录 Turnstile 的预算（秒）；90s ≈ 2 遍候选偏移扫描
 
 # Turnstile 复选框在控件盒子里的横向候选偏移（px，相对盒子左边缘）。
@@ -461,6 +461,122 @@ def wait_token(sb, seconds):
     return False
 
 
+# --------------------------------------------------------------------------- #
+# 诊断探针（只读，不改流程）：Turnstile error-callback 错误码 + 浏览器指纹 + WebRTC
+# --------------------------------------------------------------------------- #
+# 纯被动监听：Turnstile 的挑战 iframe 会往父窗口 postMessage（状态/错误码都在里面）。
+# 不碰 window.turnstile —— 试过用 defineProperty 劫持它，api.js 里 `"turnstile" in window`
+# 为 true 会误判「已加载过」，控件直接不渲染，所以改成只听消息、不拦任何东西。
+TS_HOOK_JS = r"""
+(function(){
+  if (window.__tsDiag) return;
+  window.__tsDiag = {msgs: []};
+  window.addEventListener('message', function(e){
+    try {
+      var d = e.data;
+      var s = (typeof d === 'string') ? d : JSON.stringify(d);
+      if (!s) return;
+      s = s.replace(/("token"\s*:\s*")[^"]{16,}(")/, '$1<tok>$2');
+      if (s.length > 400) s = s.slice(0, 400);
+      var t = Math.round(performance.now());
+      window.__tsDiag.msgs.push(t + ' ' + String(e.origin || '').slice(0, 40) + ' | ' + s);
+      if (window.__tsDiag.msgs.length > 60) window.__tsDiag.msgs.shift();
+    } catch(err) {}
+  }, true);
+})();
+"""
+
+FP_JS = r"""
+var o = {};
+try {
+  o.ua = navigator.userAgent;
+  o.lang = navigator.language; o.langs = (navigator.languages || []).join(',');
+  o.webdriver = navigator.webdriver;
+  o.platform = navigator.platform; o.cores = navigator.hardwareConcurrency; o.mem = navigator.deviceMemory;
+  o.plugins = navigator.plugins ? navigator.plugins.length : -1;
+  o.tz = Intl.DateTimeFormat().resolvedOptions().timeZone; o.tzOff = new Date().getTimezoneOffset();
+  o.screen = [screen.width, screen.height, screen.availWidth, screen.availHeight, window.devicePixelRatio].join('x');
+  o.win = [window.outerWidth, window.outerHeight, window.innerWidth, window.innerHeight, window.screenX, window.screenY].join(',');
+  var c = document.createElement('canvas');
+  var gl = c.getContext('webgl') || c.getContext('experimental-webgl');
+  if (gl) {
+    var ext = gl.getExtension('WEBGL_debug_renderer_info');
+    o.glVendor = ext ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR);
+    o.glRenderer = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+  } else { o.gl = 'none'; }
+  o.conn = navigator.connection ? navigator.connection.effectiveType : '';
+} catch(e) { o.err = String(e); }
+return JSON.stringify(o);
+"""
+
+WEBRTC_PROBE_JS = r"""
+var done = false;
+var cb = arguments[arguments.length - 1];
+var out = {cands: [], err: null};
+var pc = null;
+function fin(){ if (done) return; done = true; try { pc && pc.close(); } catch(e){} cb(out); }
+try {
+  pc = new RTCPeerConnection({iceServers: [{urls: 'stun:stun.l.google.com:19302'}, {urls: 'stun:stun.cloudflare.com:3478'}]});
+  pc.createDataChannel('x');
+  pc.onicecandidate = function(e){
+    if (e.candidate && e.candidate.candidate) { out.cands.push(e.candidate.candidate); }
+    else if (!e.candidate) { fin(); }
+  };
+  pc.createOffer().then(function(d){ return pc.setLocalDescription(d); }).catch(function(err){ out.err = String(err); fin(); });
+  setTimeout(fin, 4000);
+} catch (e) { out.err = String(e); fin(); }
+"""
+
+
+def _install_ts_hook(sb):
+    """在页面脚本执行前挂上 Turnstile 诊断 hook（截 error-callback 的错误码）。"""
+    try:
+        ensure_connected(sb)
+        drv_of(sb).execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": TS_HOOK_JS})
+        log("Turnstile 诊断 hook 已安装")
+        return True
+    except Exception as e:  # noqa: BLE001
+        log(f"安装 Turnstile 诊断 hook 失败: {type(e).__name__}: {str(e)[:160]}")
+        return False
+
+
+def _ts_diag(sb):
+    """读 window.__tsDiag（renderCalls / wrapped / errors / tokens）。"""
+    try:
+        return run_js(sb, "return JSON.stringify(window.__tsDiag || null)")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _fp_probe(sb):
+    """打印浏览器指纹关键项 + WebRTC candidate（看有没有泄露真实 IP）。"""
+    try:
+        fp = run_js(sb, FP_JS)
+        log(f"指纹: {str(fp)[:700]}")
+    except Exception as e:  # noqa: BLE001
+        log(f"指纹探针失败: {e}")
+    try:
+        ensure_connected(sb)
+        drv = drv_of(sb)
+        drv.set_script_timeout(10)
+        wr = drv.execute_async_script(WEBRTC_PROBE_JS)
+        if isinstance(wr, dict):
+            slim = []
+            for cstr in (wr.get("cands") or []):
+                parts = cstr.split()
+                ip = parts[4] if len(parts) > 4 else "?"
+                typ = ""
+                for j, p in enumerate(parts):
+                    if p == "typ" and j + 1 < len(parts):
+                        typ = parts[j + 1]
+                slim.append(f"{typ}:{ip}")
+            log(f"webrtc candidates: {slim} err={wr.get('err')}")
+        else:
+            log(f"webrtc 探针返回: {str(wr)[:300]}")
+    except Exception as e:  # noqa: BLE001
+        log(f"webrtc 探针失败: {type(e).__name__}: {str(e)[:160]}")
+
+
 def cdp_click(sb, x, y):
     """用 CDP Input.dispatchMouseEvent 在「视口坐标」上真实点一下。
 
@@ -609,6 +725,7 @@ def _ts_shot(sb, name):
             f.write(png)
         tok = turnstile_token(sb)
         log(f"ts_shot[{name}]: 已保存 {path} ({len(png)} bytes) 盒子={box} token长度={len(tok)}")
+        log(f"ts_diag[{name}]: {str(_ts_diag(sb))[:1400]}")
         tg_send_photo(path, f"Turnstile 控件截图 [{name}] 盒子={box} token长度={len(tok)}")
         # 同一张图再按 base64 分块打进 Actions 日志（只含控件区域，不含账号信息），
         # 这样不用改 workflow / 传 artifact 也能把截图取出来看。
@@ -658,7 +775,7 @@ def solve_turnstile(sb, tag="Turnstile", timeout=90):
                 shot_after_sweep = True
                 _ts_shot(sb, f"{slug}_after_sweep_{time.strftime('%H%M%S')}")
         time.sleep(1.5)
-    log(f"{tag} 超时未通过（控件盒子={_ts_box(sb)}）")
+    log(f"{tag} 超时未通过（控件盒子={_ts_box(sb)}） ts_diag={str(_ts_diag(sb))[:1400]}")
     if not shot_after_sweep:
         _ts_shot(sb, slug + "_timeout")
     return ""
@@ -800,6 +917,7 @@ def dump(sb, tag):
 
 
 def login(sb):
+    _install_ts_hook(sb)
     log(f"打开 {LOGIN_URL}")
     sb.open(LOGIN_URL)
     sb.wait_for_element_visible("#email", timeout=40)
@@ -820,6 +938,7 @@ def login(sb):
         return False
     sb.update_text("#ea-password", PASSWORD)
     sb.sleep(0.5)
+    _fp_probe(sb)
 
     token = solve_turnstile(sb, "登录 Turnstile", timeout=LOGIN_TS_TIMEOUT)
     if not token:
