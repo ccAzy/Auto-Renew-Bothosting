@@ -479,7 +479,7 @@ if (!window.__tsDiag) {
       var s = (typeof d === 'string') ? d : JSON.stringify(d);
       if (!s) return;
       s = s.replace(/("token"\s*:\s*")[^"]{16,}(")/, '$1<tok>$2');
-      if (s.length > 400) s = s.slice(0, 400);
+      if (s.length > 240) s = s.slice(0, 240);
       var t = Math.round(performance.now());
       window.__tsDiag.msgs.push(t + ' ' + String(e.origin || '').slice(0, 40) + ' | ' + s);
       if (window.__tsDiag.msgs.length > 60) window.__tsDiag.msgs.shift();
@@ -543,9 +543,23 @@ def _install_ts_hook(sb):
 
 
 def _ts_diag(sb):
-    """读 window.__tsDiag（renderCalls / wrapped / errors / tokens）。"""
+    """读 window.__tsDiag 摘要：消息条数 + 各 event 计数 + 最后 8 条消息。
+
+    只打前面几条的话，后面真正关键的事件（interactiveEnd / complete / error）会被截掉，
+    所以这里在 JS 里先统计再只回传尾部。
+    """
     try:
-        return run_js(sb, "return JSON.stringify(window.__tsDiag || null)")
+        return run_js(sb, r"""
+            var d = window.__tsDiag || null;
+            if (!d) return 'null';
+            var msgs = d.msgs || [];
+            var ev = {};
+            for (var i = 0; i < msgs.length; i++) {
+                var m = msgs[i].match(/"event":"([a-zA-Z]+)"/);
+                if (m) ev[m[1]] = (ev[m[1]] || 0) + 1;
+            }
+            return JSON.stringify({n: msgs.length, events: ev, tail: msgs.slice(-8)});
+        """)
     except Exception:  # noqa: BLE001
         return None
 
@@ -727,7 +741,7 @@ def _ts_shot(sb, name):
             f.write(png)
         tok = turnstile_token(sb)
         log(f"ts_shot[{name}]: 已保存 {path} ({len(png)} bytes) 盒子={box} token长度={len(tok)}")
-        log(f"ts_diag[{name}]: {str(_ts_diag(sb))[:1400]}")
+        log(f"ts_diag[{name}]: {str(_ts_diag(sb))[:2600]}")
         tg_send_photo(path, f"Turnstile 控件截图 [{name}] 盒子={box} token长度={len(tok)}")
         # 同一张图再按 base64 分块打进 Actions 日志（只含控件区域，不含账号信息），
         # 这样不用改 workflow / 传 artifact 也能把截图取出来看。
@@ -777,7 +791,7 @@ def solve_turnstile(sb, tag="Turnstile", timeout=90):
                 shot_after_sweep = True
                 _ts_shot(sb, f"{slug}_after_sweep_{time.strftime('%H%M%S')}")
         time.sleep(1.5)
-    log(f"{tag} 超时未通过（控件盒子={_ts_box(sb)}） ts_diag={str(_ts_diag(sb))[:1400]}")
+    log(f"{tag} 超时未通过（控件盒子={_ts_box(sb)}） ts_diag={str(_ts_diag(sb))[:2600]}")
     if not shot_after_sweep:
         _ts_shot(sb, slug + "_timeout")
     return ""
