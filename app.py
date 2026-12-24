@@ -964,6 +964,16 @@ def dump(sb, tag):
 
 
 def login(sb):
+    """登录；任何一步抛异常（页面打不开、元素等不到）都算这一轮登录失败 → 交给 main 换出口。"""
+    try:
+        return _login_inner(sb)
+    except Exception as e:  # noqa: BLE001
+        log(f"login 过程异常: {type(e).__name__}: {str(e)[:200]}")
+        dump(sb, "login_exc")
+        return False
+
+
+def _login_inner(sb):
     log(f"打开 {LOGIN_URL}")
     sb.open(LOGIN_URL)
     sb.wait_for_element_visible("#email", timeout=40)
@@ -1241,7 +1251,9 @@ def main():
             if IS_PROXY and rnd > 1:
                 clash_pick("auto")   # 换过节点才需要切回自动
             return
-        except LoginFailed:
+        except Exception as e:  # noqa: BLE001
+            if not isinstance(e, LoginFailed):
+                log(f"本轮异常: {type(e).__name__}: {str(e)[:200]}")
             last_error = "见 Actions 日志"
             if rnd >= TURNSTILE_ROTATE_ROUNDS:
                 break
@@ -1262,8 +1274,8 @@ def main():
             run_attempt({"uc": True, "headless": HEADLESS, "locale_code": "en-US",
                          "chromium_arg": "--enable-unsafe-swiftshader"}, prev_fail)
             return
-        except LoginFailed:
-            log("直连也没过 Turnstile")
+        except Exception as e:  # noqa: BLE001
+            log(f"直连也没过 Turnstile: {type(e).__name__}: {str(e)[:160]}")
 
     fc = prev_fail + 1
     delay = retry_delay(fc)
