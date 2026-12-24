@@ -222,6 +222,26 @@ def rotate_exit(tried):
     return ""
 
 
+# 12-22 run 36 唯一过了 Turnstile 的节点是 n29（日志 auto=n29）。12-23 起试过的 10 个出口
+# （n0/n19/n20/n21/n24/n27/n30/n33/n40 + runner 直连）全被 CF 判 Verification failed，
+# 所以轮换时先把这几个「以前过过的」节点捞出来单独试一轮，再走按延迟选优的 rotate_exit。
+PREFERRED_NODES = ("n29",)
+
+
+def pick_preferred(tried):
+    """先试 PREFERRED_NODES 里还没试过、且订阅里还在的节点；没有可用的返回 ""。"""
+    try:
+        tags = clash_node_tags()
+    except Exception:  # noqa: BLE001
+        tags = []
+    for tag in PREFERRED_NODES:
+        if tag in tags and tag not in tried and clash_pick(tag):
+            tried.add(tag)
+            log(f"优先试以前成功过的节点 → {tag}（当前 now={clash_now()}）")
+            return tag
+    return ""
+
+
 def notify(status, extra="", error="", expiry=""):
     now = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 8 * 3600))
     lines = ["Bot-hosting 自动续期", "", status, f"账号: {masked_email()}"]
@@ -1079,7 +1099,7 @@ def main():
             if rnd >= TURNSTILE_ROTATE_ROUNDS:
                 break
             log(f"登录失败（第 {rnd}/{TURNSTILE_ROTATE_ROUNDS} 轮）。准备换出口再试…")
-            new_tag = rotate_exit(tried)
+            new_tag = pick_preferred(tried) or rotate_exit(tried)
             if not new_tag:
                 log("换不到别的节点，放弃换出口")
                 break
