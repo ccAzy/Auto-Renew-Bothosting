@@ -69,11 +69,11 @@ TURNSTILE_ROTATE_ROUNDS = 6       # 登录 Turnstile 最多换几轮出口（每
 LOGIN_TS_TIMEOUT = 90             # 每轮登录 Turnstile 的预算（秒）；90s ≈ 2 遍候选偏移扫描
 
 # Turnstile 复选框在控件盒子里的横向候选偏移（px，相对盒子左边缘）。
-# 2026-12-24 实测（Chrome 159，控件盒子 300×71）：复选框画在 hr.x+9 .. hr.x+32，
-# 中心 ≈ hr.x+20；旧版 300×65 布局中心在 hr.x+30 附近。点偏一点单击会被直接吞掉
-# （控件毫无反应、也不报错），所以按候选偏移逐个点、每点一次看一眼 token，点中即停。
-TS_CLICK_OFFSETS = (20, 16, 24, 28, 12, 30, 32, 22, 26, 18, 34, 36)
-TS_CLICK_SETTLE = 3.5             # 每次点击后轮询 token 的秒数
+# 2026-12-24 实测（Chrome 159，控件盒子 300×71）：复选框画在 hr.x+9 .. hr.x+32，中心 ≈ hr.x+20。
+# 点一次之后要等 CF 确认（手动是 3~5s，走代理更慢），确认完 token 才会出来；
+# 确认期间绝不能再点，所以 TS_CLICK_WAIT 给足 9s，等满还没出才换下一个偏移。
+TS_CLICK_OFFSETS = (20, 16, 24, 28, 12, 30)
+TS_CLICK_WAIT = 9.0               # 点一下之后等 CF 确认的秒数（期间只轮询 token，不再点）
 
 if not (EMAIL and PASSWORD):
     print("未配置 EMAIL / PASSWORD，退出。")
@@ -505,17 +505,22 @@ def _log_x11_geom():
         log(f"x11 指针读取失败: {e}")
 
 
+_first_click_shot_done = False
+
+
 def xdotool_click(sb, timeout=10):
-    """沿 Turnstile 控件盒子扫候选偏移点复选框；点出 token 返回 True。
+    """点 Turnstile 复选框直到出 token（或候选偏移用完）；出 token 返回 True。
 
-    每个候选偏移先用 CDP 在视口坐标上点（主），再用 xdotool 在屏幕坐标上点（备），
-    每点一下轮询一会儿 token。全都点完还没有 token 返回 False，交给后面的兜底。
+    流程对齐手动操作（2026-12-24 按用户手动续期的经验改）：
+      1) 等控件加载出来（_ts_box 轮询到盒子出现为止）
+      2) 在复选框上点一下（CDP 真实鼠标事件，视口坐标；CDP 不可用才退 xdotool 屏幕坐标）
+      3) 等 3~5s 让 CF 确认——期间绝不再点，只轮询 token（TS_CLICK_WAIT=9s）
+      4) token 出来才算过；等满 9s 还没出，才换下一个偏移再点一下
 
-    背景：run 43/44 里 xdotool 把 12 个偏移（含复选框正中心）全点了一遍，控件
-    截图（run44_login_after_sweep.png）还是原样的「Verify you are human」——
-    说明那台 runner 上 xdotool 的 X11 点击根本没落到控件上（或没被 Chrome 当成
-    点击），所以加了不依赖 X11 的 CDP 点击作为主路径。
+    上一版是每 1.75s 就补一下（CDP 一下 + xdotool 一下交替），CF 还没确认完又挨一下，
+    很可能把校验打断——run 45~48 全是「Verification failed」。
     """
+    global _first_click_shot_done
     deadline = time.time() + timeout
     box = None
     while time.time() < deadline:
@@ -542,18 +547,14 @@ def xdotool_click(sb, timeout=10):
         cy = int(round(box["y"] + box["h"] / 2.0))
         log(f"Turnstile 控件盒子 x={box['x']} y={box['y']} {box['w']}x{box['h']} "
             f"窗口偏移 sx={sx} sy={sy} bar={bar}")
-        for dx in TS_CLICK_OFFSETS:
+        for i, dx in enumerate(TS_CLICK_OFFSETS):
             if turnstile_token(sb):
                 return True
             vx, vy = int(box["x"]) + dx, cy                  # 视口坐标（CDP 用）
-            # A) CDP 真实鼠标事件（不依赖 X11 / 窗口焦点）
-            if cdp_click(sb, vx, vy):
-                log(f"cdp 点击 Turnstile 视口({vx},{vy}) dx={dx}")
-                if wait_token(sb, TS_CLICK_SETTLE / 2):
-                    log(f"Turnstile token 已拿到（cdp dx={dx}）")
-                    return True
-            # B) xdotool 屏幕坐标点击（备选）
-            if posix:
+            how = "cdp"
+            clicked = cdp_click(sb, vx, vy)
+            if not clicked and posix:
+                # CDP 点不了才退 xdotool 屏幕坐标
                 x, y = vx + sx, vy + sy + bar
                 # 不用 --sync（4.60.4 起 X 状态会卡住 → 5s 超时 → 这一轮就白点了）；
                 # 直接 mousemove + click，超时放宽。
@@ -561,14 +562,26 @@ def xdotool_click(sb, timeout=10):
                                timeout=8, stderr=subprocess.DEVNULL)
                 time.sleep(0.15)
                 subprocess.run(["xdotool", "click", "1"], timeout=8, stderr=subprocess.DEVNULL)
-                log(f"xdotool 点击 Turnstile ({x},{y}) dx={dx}")
-                if wait_token(sb, TS_CLICK_SETTLE / 2):
-                    log(f"Turnstile token 已拿到（xdotool dx={dx}）")
+                how, clicked = "xdotool", True
+            if not clicked:
+                log(f"dx={dx} 点击失败（cdp 不可用且非 posix）")
+                return False
+            t0 = time.time()
+            log(f"{how} 点击 Turnstile 视口({vx},{vy}) dx={dx}，等 {TS_CLICK_WAIT:.0f}s 让它确认（期间不再点）")
+            while time.time() - t0 < TS_CLICK_WAIT:
+                time.sleep(0.3)
+                if turnstile_token(sb):
+                    log(f"Turnstile token 已拿到（dx={dx}，点击后 {time.time() - t0:.1f}s）")
                     return True
+            log(f"dx={dx} 等了 {TS_CLICK_WAIT:.0f}s 没出 token")
+            if i == 0 and not _first_click_shot_done:
+                # 第一次点击 + 等满 9s 仍无 token：截一张控件图看它是「还在转圈/原样」还是「已经 failed」
+                _first_click_shot_done = True
+                _ts_shot(sb, f"after_first_click_{time.strftime('%H%M%S')}")
         log("候选偏移都点过了，还没拿到 token")
         return False
     except Exception as e:  # noqa: BLE001
-        log(f"xdotool 点击失败: {e}")
+        log(f"点击 Turnstile 失败: {e}")
         return False
 
 
@@ -613,10 +626,12 @@ def _ts_shot(sb, name):
 def solve_turnstile(sb, tag="Turnstile", timeout=90):
     """返回 token 字符串；没拿到返回空串。
 
-    点击策略（按顺序）:
-      1) xdotool 按控件坐标点击（需要 _activate_window 提窗口，旧版验证过最可靠）
-      2) sb.cdp.gui_click_x_y 坐标点击
-      3) sb.cdp.click_captcha / sb.uc_gui_click_captcha（最后兜底）
+    流程（对齐手动操作）：等控件出现 → 在复选框上点一下 → 等 TS_CLICK_WAIT 秒让 CF 确认
+    （期间只轮询 token，不再点）→ 没出 token 才换下一个偏移再点。一整轮偏移都没出 token
+    就截一张控件图，再从头来一轮，直到 timeout。
+
+    原来还有 gui_click_x_y / uc_gui_click_captcha 两个兜底，已去掉：它们只在整轮失败后
+    立刻再补一下点击，正好打断可能还在确认中的校验；run 42~48 里也从没起过作用。
     """
     tok = turnstile_token(sb)
     if tok:
@@ -636,50 +651,12 @@ def solve_turnstile(sb, tag="Turnstile", timeout=90):
             clicks += 1
             next_click = time.time() + 10 + random.uniform(0, 3)
             log(f"第 {clicks} 次尝试点击 {tag}")
-
-            clicked = False
-            # 1) xdotool 坐标点击（最可靠，旧版验证过）
             if xdotool_click(sb):
-                clicked = True
-            elif not shot_after_sweep:
-                # 一整轮候选偏移都点完了还没 token：截一张控件当前的样子
+                continue  # 下一轮循环顶部的 turnstile_token 会把 token 取出来
+            if not shot_after_sweep:
+                # 一整轮候选偏移都点完、等完还没 token：截一张控件当前的样子
                 shot_after_sweep = True
                 _ts_shot(sb, f"{slug}_after_sweep_{time.strftime('%H%M%S')}")
-
-            # 2) CDP/pyautogui 坐标点击（gui_click_x_y 走 pyautogui，用的是屏幕坐标）
-            if not clicked:
-                box = _ts_box(sb)
-                try:
-                    if box and hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
-                        geo = run_js(sb, "return [window.screenX||0, window.screenY||0,"
-                                         "(window.outerHeight||800)-(window.innerHeight||768)].join('|');")
-                        sx, sy, bar = (int(float(v or 0)) for v in str(geo).split("|"))
-                        sb.cdp.gui_click_x_y(int(box["x"]) + TS_CLICK_OFFSETS[0] + sx,
-                                             int(round(box["y"] + box["h"] / 2.0)) + sy + bar)
-                        log("cdp.gui_click_x_y 已点击 Turnstile")
-                        clicked = True
-                except Exception as e:  # noqa: BLE001
-                    log(f"cdp.gui_click_x_y 失败: {type(e).__name__}: {str(e)[:120]}")
-
-            # 3) SB 自带兜底
-            if not clicked:
-                for fn_name in ("uc_gui_click_captcha", "uc_gui_handle_captcha"):
-                    fn = getattr(sb, fn_name, None)
-                    if fn is None:
-                        continue
-                    try:
-                        fn()
-                        log(f"{fn_name} 已调用")
-                        clicked = True
-                        break
-                    except Exception as e:  # noqa: BLE001
-                        log(f"{fn_name} 失败: {type(e).__name__}: {str(e)[:120]}")
-                if not clicked and hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
-                    try:
-                        sb.cdp.click_captcha()
-                        log("cdp.click_captcha 已调用")
-                    except Exception as e:  # noqa: BLE001
-                        log(f"cdp.click_captcha 失败: {e}")
         time.sleep(1.5)
     log(f"{tag} 超时未通过（控件盒子={_ts_box(sb)}）")
     if not shot_after_sweep:
