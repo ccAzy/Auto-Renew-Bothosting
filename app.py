@@ -1087,6 +1087,16 @@ def main():
     if IS_PROXY and tried:
         clash_pick("auto")
 
+    # 代理节点全被 Turnstile 拒了（"Verification failed"）时，最后再试一次直连：
+    # 不走 sing-box，用 runner 自己的出口 IP。过了就照常续期，过不了就算了。
+    if IS_PROXY:
+        log("代理节点都没过 Turnstile，最后试一次直连（不走代理）…")
+        try:
+            run_attempt({"uc": True, "headless": HEADLESS, "locale_code": "en-US"}, prev_fail)
+            return
+        except LoginFailed:
+            log("直连也没过 Turnstile")
+
     fc = prev_fail + 1
     delay = retry_delay(fc)
     log(f"登录失败，{delay // 60} 分钟后重试 (fail_count={fc})")
