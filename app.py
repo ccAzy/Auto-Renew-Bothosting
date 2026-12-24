@@ -593,25 +593,56 @@ def _fp_probe(sb):
         log(f"webrtc 探针失败: {type(e).__name__}: {str(e)[:160]}")
 
 
-def cdp_click(sb, x, y):
+def _human_mouse_move(drv, x, y):
+    """拟人鼠标轨迹：从屏幕内随机起点分 18~26 步 ease-out 移到 (x, y)，带轻微抖动。
+
+    run 52 拿到的 Turnstile 错误码是 600010（challenge execution failure / bot-like
+    behavior detected）。之前是 mouseMoved 瞬移到坐标立刻按下——没有轨迹、没有停顿，
+    这是最典型的机器人行为特征。这里补上轨迹：移动 → 停顿 → 对准 → 再按下。
+    """
+    x0 = random.randint(40, 1240)
+    y0 = random.randint(60, 700)
+    if abs(x0 - x) < 60 and abs(y0 - y) < 60:      # 起点别离目标太近
+        y0 = max(40, y - 180)
+    steps = random.randint(18, 26)
+    for i in range(1, steps + 1):
+        t = i / float(steps)
+        e = 1.0 - (1.0 - t) ** 3                    # ease-out：先快后慢
+        jit = (1.0 - t)                              # 越接近目标抖动越小
+        px = x0 + (x - x0) * e + random.uniform(-2.0, 2.0) * jit
+        py = y0 + (y - y0) * e + random.uniform(-2.0, 2.0) * jit
+        drv.execute_cdp_cmd("Input.dispatchMouseEvent",
+                            {"type": "mouseMoved", "x": round(px, 1), "y": round(py, 1),
+                             "button": "none", "buttons": 0})
+        time.sleep(random.uniform(0.012, 0.035))
+    time.sleep(random.uniform(0.15, 0.35))          # 到点后停一下
+    drv.execute_cdp_cmd("Input.dispatchMouseEvent",
+                        {"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0})
+    time.sleep(random.uniform(0.08, 0.22))          # 对准再停一下
+
+
+def cdp_click(sb, x, y, human=True):
     """用 CDP Input.dispatchMouseEvent 在「视口坐标」上真实点一下。
 
     和 xdotool / pyautogui 不同：坐标就是 getBoundingClientRect 那套视口坐标，
     不依赖 X11 窗口位置、窗口有没有焦点、窗口装饰高度；由浏览器自己按坐标做
     命中测试并派发到最顶层 frame（包括 challenges.cloudflare.com 的 OOPIF）。
-    本地实测：点在复选框中心，1s 内出 token。
+    human=True 时先走拟人鼠标轨迹再按下（见 _human_mouse_move）。
     """
     try:
         ensure_connected(sb)
         drv = drv_of(sb)
-        drv.execute_cdp_cmd("Input.dispatchMouseEvent",
-                            {"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0})
-        time.sleep(0.06)
+        if human:
+            _human_mouse_move(drv, x, y)
+        else:
+            drv.execute_cdp_cmd("Input.dispatchMouseEvent",
+                                {"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0})
+            time.sleep(0.06)
         for typ in ("mousePressed", "mouseReleased"):
             drv.execute_cdp_cmd("Input.dispatchMouseEvent",
                                 {"type": typ, "x": x, "y": y, "button": "left",
                                  "buttons": 1, "clickCount": 1})
-            time.sleep(0.06)
+            time.sleep(random.uniform(0.04, 0.09))
         return True
     except Exception as e:  # noqa: BLE001
         log(f"cdp_click 失败: {type(e).__name__}: {str(e)[:160]}")
