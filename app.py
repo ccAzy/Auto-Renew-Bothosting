@@ -430,15 +430,71 @@ def _ts_box(sb):
         return None
 
 
-def xdotool_click(sb, timeout=10):
-    """按 Turnstile 控件盒子用 xdotool 点复选框；点出 token 返回 True。
+def wait_token(sb, seconds):
+    """轮询 token，seconds 秒内拿到返回 True。"""
+    t_end = time.time() + seconds
+    while time.time() < t_end:
+        time.sleep(0.3)
+        if turnstile_token(sb):
+            return True
+    return False
 
-    以前写死一个点 hr.x+30：实测那个点压在复选框右边缘（盒子 x+9..x+32）上，
-    时灵时不灵，而且第一下经常被吞。现在沿复选框横向扫一串候选偏移，每点一次
-    轮询 token，拿到就收工；全都点完还没有 token 就返回 False，交给后面的兜底。
+
+def cdp_click(sb, x, y):
+    """用 CDP Input.dispatchMouseEvent 在「视口坐标」上真实点一下。
+
+    和 xdotool / pyautogui 不同：坐标就是 getBoundingClientRect 那套视口坐标，
+    不依赖 X11 窗口位置、窗口有没有焦点、窗口装饰高度；由浏览器自己按坐标做
+    命中测试并派发到最顶层 frame（包括 challenges.cloudflare.com 的 OOPIF）。
+    本地实测：点在复选框中心，1s 内出 token。
     """
-    if os.name == "nt":
+    try:
+        ensure_connected(sb)
+        drv = drv_of(sb)
+        drv.execute_cdp_cmd("Input.dispatchMouseEvent",
+                            {"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0})
+        time.sleep(0.06)
+        for typ in ("mousePressed", "mouseReleased"):
+            drv.execute_cdp_cmd("Input.dispatchMouseEvent",
+                                {"type": typ, "x": x, "y": y, "button": "left",
+                                 "buttons": 1, "clickCount": 1})
+            time.sleep(0.06)
+        return True
+    except Exception as e:  # noqa: BLE001
+        log(f"cdp_click 失败: {type(e).__name__}: {str(e)[:160]}")
         return False
+
+
+def _log_x11_geom():
+    """诊断：把 xdotool 眼里的 Chrome 窗口几何 / 指针位置打进日志。"""
+    try:
+        wids = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", "chrome"],
+                              capture_output=True, text=True, timeout=5).stdout.split()
+        for wid in wids[:1]:
+            g = subprocess.run(["xdotool", "getwindowgeometry", "--shell", wid],
+                               capture_output=True, text=True, timeout=5).stdout.split()
+            log("x11 chrome 窗口几何: " + " ".join(g)[:200])
+    except Exception as e:  # noqa: BLE001
+        log(f"x11 窗口几何读取失败: {e}")
+    try:
+        loc = subprocess.run(["xdotool", "getmouselocation", "--shell"],
+                             capture_output=True, text=True, timeout=5).stdout.split()
+        log("x11 指针: " + " ".join(loc)[:160])
+    except Exception as e:  # noqa: BLE001
+        log(f"x11 指针读取失败: {e}")
+
+
+def xdotool_click(sb, timeout=10):
+    """沿 Turnstile 控件盒子扫候选偏移点复选框；点出 token 返回 True。
+
+    每个候选偏移先用 CDP 在视口坐标上点（主），再用 xdotool 在屏幕坐标上点（备），
+    每点一下轮询一会儿 token。全都点完还没有 token 返回 False，交给后面的兜底。
+
+    背景：run 43/44 里 xdotool 把 12 个偏移（含复选框正中心）全点了一遍，控件
+    截图（run44_login_after_sweep.png）还是原样的「Verify you are human」——
+    说明那台 runner 上 xdotool 的 X11 点击根本没落到控件上（或没被 Chrome 当成
+    点击），所以加了不依赖 X11 的 CDP 点击作为主路径。
+    """
     deadline = time.time() + timeout
     box = None
     while time.time() < deadline:
@@ -449,30 +505,44 @@ def xdotool_click(sb, timeout=10):
     if not box:
         log("无法定位 Turnstile 控件坐标")
         return False
+    posix = os.name != "nt"
+    sx = sy = bar = 0
+    if posix:
+        try:
+            geo = run_js(sb, "return [window.screenX||0, window.screenY||0,"
+                             "(window.outerHeight||800)-(window.innerHeight||768)].join('|');")
+            sx, sy, bar = (int(float(v or 0)) for v in str(geo).split("|"))
+            _activate_window()
+            _log_x11_geom()
+        except Exception as e:  # noqa: BLE001
+            log(f"读取窗口偏移失败（xdotool 将不可用）: {e}")
+            posix = False
     try:
-        geo = run_js(sb, "return [window.screenX||0, window.screenY||0,"
-                         "(window.outerHeight||800)-(window.innerHeight||768)].join('|');")
-        sx, sy, bar = (int(float(v or 0)) for v in str(geo).split("|"))
-        _activate_window()
         cy = int(round(box["y"] + box["h"] / 2.0))
-        log(f"Turnstile 控件盒子 x={box['x']} y={box['y']} {box['w']}x{box['h']}")
+        log(f"Turnstile 控件盒子 x={box['x']} y={box['y']} {box['w']}x{box['h']} "
+            f"窗口偏移 sx={sx} sy={sy} bar={bar}")
         for dx in TS_CLICK_OFFSETS:
             if turnstile_token(sb):
                 return True
-            x, y = int(box["x"]) + dx + sx, cy + sy + bar
-            # 不用 --sync（4.60.4 起 X 状态会卡住 → 5s 超时 → 这一轮就白点了）；
-            # 直接 mousemove + click，超时放宽。
-            subprocess.run(["xdotool", "mousemove", str(x), str(y)],
-                           timeout=8, stderr=subprocess.DEVNULL)
-            time.sleep(0.15)
-            subprocess.run(["xdotool", "click", "1"], timeout=8, stderr=subprocess.DEVNULL)
-            log(f"xdotool 点击 Turnstile ({x},{y}) dx={dx}")
-            # 点中后 CF 一般 1~2s 回 token；等一下没出再换下一个偏移
-            t_end = time.time() + TS_CLICK_SETTLE
-            while time.time() < t_end:
-                time.sleep(0.3)
-                if turnstile_token(sb):
-                    log(f"Turnstile token 已拿到（dx={dx}）")
+            vx, vy = int(box["x"]) + dx, cy                  # 视口坐标（CDP 用）
+            # A) CDP 真实鼠标事件（不依赖 X11 / 窗口焦点）
+            if cdp_click(sb, vx, vy):
+                log(f"cdp 点击 Turnstile 视口({vx},{vy}) dx={dx}")
+                if wait_token(sb, TS_CLICK_SETTLE / 2):
+                    log(f"Turnstile token 已拿到（cdp dx={dx}）")
+                    return True
+            # B) xdotool 屏幕坐标点击（备选）
+            if posix:
+                x, y = vx + sx, vy + sy + bar
+                # 不用 --sync（4.60.4 起 X 状态会卡住 → 5s 超时 → 这一轮就白点了）；
+                # 直接 mousemove + click，超时放宽。
+                subprocess.run(["xdotool", "mousemove", str(x), str(y)],
+                               timeout=8, stderr=subprocess.DEVNULL)
+                time.sleep(0.15)
+                subprocess.run(["xdotool", "click", "1"], timeout=8, stderr=subprocess.DEVNULL)
+                log(f"xdotool 点击 Turnstile ({x},{y}) dx={dx}")
+                if wait_token(sb, TS_CLICK_SETTLE / 2):
+                    log(f"Turnstile token 已拿到（xdotool dx={dx}）")
                     return True
         log("候选偏移都点过了，还没拿到 token")
         return False
