@@ -379,6 +379,23 @@ def turnstile_token(sb):
         return ""
 
 
+def turnstile_token_cdp(sb):
+    """只走 sb.cdp.evaluate（直连 CDP 的 Runtime.evaluate，不经过 chromedriver 的
+    execute_script）。
+
+    run 52~55 的 Turnstile 事件流都是：点击 → interactiveBegin → (~1s) interactiveEnd
+    → (~0.4s) fail 600010。而我们的等待循环每 0.3s 调一次 turnstile_token() →
+    sb.execute_script → chromedriver 在挑战进行中反复执行 JS。校验窗口里被 WebDriver
+    插一脚是典型的自动化特征。这里改成：点完之后纯 sleep，不做任何 JS 调用，
+    睡醒了再用最轻的 CDP evaluate 看一眼 token。
+    """
+    try:
+        tok = sb.cdp.evaluate("(function(){ " + TOKEN_JS + " })()")
+        return tok if isinstance(tok, str) else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _activate_window():
     """Xvfb 下把 Chrome 窗口提到前台，否则 xdotool 点击可能落在别处。"""
     if os.name == "nt":
@@ -764,12 +781,12 @@ def xdotool_click(sb, timeout=10):
                 log(f"dx={dx} 点击失败（cdp 不可用且非 posix）")
                 return False
             t0 = time.time()
-            log(f"{how} 点击 Turnstile 视口({vx},{vy}) dx={dx}，等 {TS_CLICK_WAIT:.0f}s 让它确认（期间不再点）")
-            while time.time() - t0 < TS_CLICK_WAIT:
-                time.sleep(0.3)
-                if turnstile_token(sb):
-                    log(f"Turnstile token 已拿到（dx={dx}，点击后 {time.time() - t0:.1f}s）")
-                    return True
+            log(f"{how} 点击 Turnstile 视口({vx},{vy}) dx={dx}，静等 {TS_CLICK_WAIT:.0f}s 让它确认"
+                f"（期间不点、不调任何 JS/WebDriver）")
+            time.sleep(TS_CLICK_WAIT)
+            if turnstile_token_cdp(sb):
+                log(f"Turnstile token 已拿到（dx={dx}，点击后 {time.time() - t0:.1f}s 检查）")
+                return True
             log(f"dx={dx} 等了 {TS_CLICK_WAIT:.0f}s 没出 token")
             if i == 0 and not _first_click_shot_done:
                 # 第一次点击 + 等满 9s 仍无 token：截一张控件图看它是「还在转圈/原样」还是「已经 failed」
